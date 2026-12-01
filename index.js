@@ -63,8 +63,9 @@ app.get('/', (req, res) => {
 // OTP取得エンドポイント
 app.all('/api/otp', async (req, res) => {
     const params = req.method === 'POST' ? req.body : req.query;
-    const { host, port, user, pass, security, targetEmail, notBefore } = params;
+    const { host, port, user, pass, security, targetEmail, notBefore, mailbox } = params;
     const notBeforeMs = notBefore ? parseInt(notBefore, 10) : 0;
+    const otpMailbox = normalizeMailbox(mailbox);
 
     if (!host || !port || !user || !pass) {
         return res.json({
@@ -92,7 +93,7 @@ app.all('/api/otp', async (req, res) => {
 
     try {
         const result = await runWithMailboxLock(imapConfig, () =>
-            fetchOTP(imapConfig, String(targetEmail).trim(), notBeforeMs)
+            fetchOTP(imapConfig, String(targetEmail).trim(), notBeforeMs, otpMailbox)
         );
         return res.json(result);
     } catch (err) {
@@ -152,6 +153,13 @@ const FETCH_ENVELOPE_TIMEOUT_MS = 7000;
 // notBefore よりこれだけ前のメールは古いOTPとみなす（端末JSと同程度の猶予）
 const NOT_BEFORE_GRACE_MS = 120000;
 const POKEMON_OTP_FROM = 'pokemoncenter-online.com';
+const DEFAULT_OTP_MAILBOX = 'INBOX';
+
+function normalizeMailbox(mailbox) {
+    const m = String(mailbox || DEFAULT_OTP_MAILBOX).trim();
+    if (!m) return DEFAULT_OTP_MAILBOX;
+    return m.replace(/[/\\]+/g, '');
+}
 
 const POKEMON_FROM_HINTS = ['pokemoncenter', 'pokemon', 'ポケモン', 'pb-noreply'];
 
@@ -269,17 +277,47 @@ function imapSearch(imap, criteria) {
     });
 }
 
-// Zohoは検索前に再SELECTしないと新着がSEARCHに乗らないことがある
-function imapMailboxRefresh(imap) {
+function imapOpenBox(imap, mailbox, readOnly = false) {
+    const boxName = normalizeMailbox(mailbox);
     return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('INBOX更新タイムアウト')), 8000);
+        imap.openBox(boxName, readOnly, (err, box) => {
+            if (err) reject(err);
+            else resolve({ box, mailbox: boxName });
+        });
+    });
+}
+
+async function imapOpenOtpMailbox(imap, preferredMailbox) {
+    const preferred = normalizeMailbox(preferredMailbox);
+    const attempts = preferred === DEFAULT_OTP_MAILBOX ? [DEFAULT_OTP_MAILBOX] : [preferred, DEFAULT_OTP_MAILBOX];
+    let lastErr;
+    for (const name of attempts) {
+        try {
+            const opened = await imapOpenBox(imap, name, false);
+            return {
+                box: opened.box,
+                mailbox: opened.mailbox,
+                mailboxFallback: opened.mailbox !== preferred
+            };
+        } catch (e) {
+            lastErr = e;
+        }
+    }
+    throw lastErr || new Error('メールボックスを開けません');
+}
+
+// Zohoは検索前に再SELECTしないと新着がSEARCHに乗らないことがある
+function imapMailboxRefresh(imap, mailbox) {
+    const boxName = normalizeMailbox(mailbox);
+    return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('メールボックス更新タイムアウト')), 8000);
         imap.closeBox(false, (closeErr) => {
             if (closeErr) {
                 clearTimeout(timer);
                 reject(closeErr);
                 return;
             }
-            imap.openBox('INBOX', false, (openErr, box) => {
+            imap.openBox(boxName, false, (openErr, box) => {
                 clearTimeout(timer);
                 if (openErr) reject(openErr);
                 else resolve(box);
@@ -333,8 +371,8 @@ function mergeLatestUids(a, b, limit = MAX_ENVELOPE_POOL) {
     return capLatestUids([...set], limit);
 }
 
-async function gatherOtpCandidateUids(imap, notBeforeMs) {
-    await imapMailboxRefresh(imap);
+async function gatherOtpCandidateUids(imap, notBeforeMs, mailbox) {
+    await imapMailboxRefresh(imap, mailbox);
 
     const tried = ['inbox_refresh'];
     let allFrom = [];
@@ -609,19 +647,26 @@ async function tryOtpFromUids(imap, uids, targetEmail, notBeforeMs) {
     };
 }
 
-function fetchOTP(config, targetEmail, notBeforeMs) {
+function fetchOTP(config, targetEmail, notBeforeMs, preferredMailbox) {
     return new Promise((resolve) => {
         const imap = new Imap(config);
         let resolved = false;
+        let activeMailbox = normalizeMailbox(preferredMailbox);
+        let mailboxFallback = false;
         const done = (result) => {
             if (resolved) return;
             resolved = true;
             clearTimeout(timeout);
             try { imap.end(); } catch (e) { /* ignore */ }
-            resolve(result);
+            resolve({
+                mailbox: activeMailbox,
+                mailboxRequested: normalizeMailbox(preferredMailbox),
+                mailboxFallback: mailboxFallback || undefined,
+                ...result
+            });
         };
 
-        console.log('IMAP接続開始:', config.host, config.port, config.user, 'target:', targetEmail || 'none', 'notBefore:', notBeforeMs || 'none');
+        console.log('IMAP接続開始:', config.host, config.port, config.user, 'mbox:', normalizeMailbox(preferredMailbox), 'target:', targetEmail || 'none', 'notBefore:', notBeforeMs || 'none');
 
         const timeout = setTimeout(() => {
             done({ status: 'pending', message: 'タイムアウト（22秒）', phase: 'timeout' });
@@ -632,19 +677,10 @@ function fetchOTP(config, targetEmail, notBeforeMs) {
         });
 
         imap.once('ready', () => {
-            imap.openBox('INBOX', false, async (err, box) => {
-                if (err) {
-                    const msg = err.message || String(err);
-                    const concurrent = /SELECT failed|UNAVAILABLE|maximum|too many|limit/i.test(msg);
-                    return done({
-                        status: concurrent ? 'pending' : 'error',
-                        message: concurrent
-                            ? `INBOX混雑（同時接続上限）: ${msg}`
-                            : 'INBOX開けない: ' + msg,
-                        phase: 'openbox',
-                        retryAfterSec: concurrent ? 15 : undefined
-                    });
-                }
+            imapOpenOtpMailbox(imap, preferredMailbox).then(async (opened) => {
+                const box = opened.box;
+                activeMailbox = opened.mailbox;
+                mailboxFallback = !!opened.mailboxFallback;
 
                 const boxInfo = {
                     total: box && box.messages && box.messages.total,
@@ -652,7 +688,7 @@ function fetchOTP(config, targetEmail, notBeforeMs) {
                 };
 
                 try {
-                    const gathered = await gatherOtpCandidateUids(imap, notBeforeMs);
+                    const gathered = await gatherOtpCandidateUids(imap, notBeforeMs, activeMailbox);
                     const envelope = await filterUidsByEnvelope(imap, gathered.uids, targetEmail, notBeforeMs);
                     const uids = envelope.uids;
                     const source = gathered.source;
@@ -707,6 +743,20 @@ function fetchOTP(config, targetEmail, notBeforeMs) {
                 } catch (searchErr) {
                     return done({ status: 'error', message: searchErr.message, inboxTotal: boxInfo.total });
                 }
+            }).catch((err) => {
+                const msg = err.message || String(err);
+                const concurrent = /SELECT failed|UNAVAILABLE|maximum|too many|limit/i.test(msg);
+                const missingBox = /unknown|does not exist|not exist|invalid/i.test(msg);
+                return done({
+                    status: concurrent ? 'pending' : 'error',
+                    message: concurrent
+                        ? `メールボックス混雑（同時接続上限）: ${msg}`
+                        : (missingBox
+                            ? `フォルダ「${normalizeMailbox(preferredMailbox)}」がありません（Zohoで作成＋フィルタ確認）`
+                            : 'メールボックスを開けない: ' + msg),
+                    phase: 'openbox',
+                    retryAfterSec: concurrent ? 15 : undefined
+                });
             });
         });
 
