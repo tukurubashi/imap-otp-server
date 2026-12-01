@@ -89,180 +89,208 @@ app.all('/api/regurl', async (req, res) => {
     }
 });
 
-function fetchOTP(config, targetEmail) {
+const OTP_SUBJECT_KEY = 'パスコード';
+const MAX_AGE_MINUTES = 15;
+
+function collectAddresses(parsed) {
+    const addrs = new Set();
+    const push = (list) => {
+        if (!list) return;
+        const items = Array.isArray(list) ? list : [list];
+        for (const a of items) {
+            if (a && a.address) addrs.add(a.address.toLowerCase());
+        }
+    };
+    push(parsed.to);
+    push(parsed.cc);
+    push(parsed.bcc);
+    if (parsed.headers) {
+        for (const key of ['delivered-to', 'x-original-to', 'envelope-to', 'x-envelope-to']) {
+            const raw = parsed.headers.get(key);
+            if (!raw) continue;
+            const text = String(raw).toLowerCase();
+            const found = text.match(/[\w.+-]+@[\w.-]+/g);
+            if (found) found.forEach((e) => addrs.add(e));
+        }
+    }
+    return addrs;
+}
+
+function emailMatchesTarget(parsed, targetEmail) {
+    if (!targetEmail) return true;
+    const t = targetEmail.trim().toLowerCase();
+    const addrs = collectAddresses(parsed);
+    if (addrs.has(t)) return true;
+    for (const a of addrs) {
+        if (a === t || a.includes(t)) return true;
+    }
+    return false;
+}
+
+function extractOtpCode(body) {
+    const match = body.match(/【パスコード】\s*(\d{6})/) ||
+        body.match(/ログイン用パスコード[^\d]*(\d{6})/) ||
+        body.match(/(\d{6})/);
+    return match ? match[1] : null;
+}
+
+function imapSearch(imap, criteria) {
     return new Promise((resolve, reject) => {
+        imap.search(criteria, (err, results) => {
+            if (err) reject(err);
+            else resolve(results || []);
+        });
+    });
+}
+
+function fetchMessage(imap, uid) {
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        const finish = (err, data) => {
+            if (settled) return;
+            settled = true;
+            if (err) reject(err);
+            else resolve(data);
+        };
+
+        const f = imap.fetch([uid], { bodies: '', markSeen: false });
+        f.on('message', (msg) => {
+            let emailData = '';
+            msg.on('body', (stream) => {
+                stream.on('data', (chunk) => {
+                    emailData += chunk.toString('utf8');
+                });
+            });
+            msg.once('end', async () => {
+                try {
+                    const parsed = await simpleParser(emailData);
+                    finish(null, { parsed, uid });
+                } catch (e) {
+                    finish(e);
+                }
+            });
+        });
+        f.once('error', (err) => finish(err));
+        f.once('end', () => {
+            setTimeout(() => finish(new Error('メール本文なし')), 3000);
+        });
+    });
+}
+
+function sinceDateDaysAgo(days) {
+    const d = new Date();
+    d.setDate(d.getDate() - days);
+    return d;
+}
+
+async function tryOtpFromUids(imap, uids, targetEmail) {
+    const sorted = [...uids].sort((a, b) => a - b);
+    let checked = 0;
+    for (let i = sorted.length - 1; i >= 0; i--) {
+        const uid = sorted[i];
+        let parsed;
+        try {
+            const msg = await fetchMessage(imap, uid);
+            parsed = msg.parsed;
+        } catch (e) {
+            continue;
+        }
+        checked++;
+        const subject = parsed.subject || '';
+        if (!subject.includes(OTP_SUBJECT_KEY)) continue;
+
+        if (!emailMatchesTarget(parsed, targetEmail)) continue;
+
+        const date = parsed.date || new Date();
+        const ageMinutes = (Date.now() - date.getTime()) / 1000 / 60;
+        if (ageMinutes > MAX_AGE_MINUTES) {
+            continue;
+        }
+
+        const body = parsed.text || parsed.html || '';
+        const code = extractOtpCode(body);
+        if (!code) continue;
+
+        imap.addFlags([uid], ['\\Seen'], () => {});
+        return {
+            status: 'success',
+            code,
+            ageMinutes: Math.round(ageMinutes),
+            messageDate: date.toISOString(),
+            subject,
+            matchedUid: uid,
+            checkedMessages: checked
+        };
+    }
+    return null;
+}
+
+function fetchOTP(config, targetEmail) {
+    return new Promise((resolve) => {
         const imap = new Imap(config);
         let resolved = false;
-        let currentPhase = 'init';
+        const done = (result) => {
+            if (resolved) return;
+            resolved = true;
+            clearTimeout(timeout);
+            try { imap.end(); } catch (e) { /* ignore */ }
+            resolve(result);
+        };
 
-        console.log('IMAP接続開始:', config.host, config.port, config.user);
+        console.log('IMAP接続開始:', config.host, config.port, config.user, 'target:', targetEmail || 'none');
 
         const timeout = setTimeout(() => {
-            if (!resolved) {
-                resolved = true;
-                try { imap.end(); } catch(e) {}
-                resolve({ status: 'pending', message: 'タイムアウト（90秒）', phase: currentPhase });
-            }
-        }, 90000);
+            done({ status: 'pending', message: 'タイムアウト（45秒）', phase: 'timeout' });
+        }, 45000);
 
         imap.once('error', (err) => {
-            console.log('IMAPエラー:', err.message);
-            if (!resolved) {
-                resolved = true;
-                clearTimeout(timeout);
-                resolve({ status: 'error', message: 'IMAP接続エラー: ' + err.message, phase: currentPhase });
-            }
+            done({ status: 'error', message: 'IMAP接続エラー: ' + err.message });
         });
 
         imap.once('ready', () => {
-            console.log('IMAP ready');
-            currentPhase = 'ready';
-            imap.openBox('INBOX', false, (err, box) => {
-                console.log('INBOX opened');
-                currentPhase = 'openbox';
+            imap.openBox('INBOX', false, async (err) => {
                 if (err) {
-                    resolved = true;
-                    clearTimeout(timeout);
-                    imap.end();
-                    return resolve({ status: 'error', message: 'INBOX開けない: ' + err.message, phase: 'openbox' });
+                    return done({ status: 'error', message: 'INBOX開けない: ' + err.message });
                 }
 
-                currentPhase = 'search';
-                // 検索条件を構築（件名に「パスコード」を含む未読メールのみ、日付フィルタなし）
-                const searchCriteria = ['UNSEEN', ['SUBJECT', 'パスコード']];
-                if (targetEmail) {
-                    searchCriteria.push(['TO', targetEmail]);
-                }
+                try {
+                    // ※TO検索はキャッチオール／エイリアスで外れやすいので使わない
+                    let uids = await imapSearch(imap, ['UNSEEN', ['SUBJECT', OTP_SUBJECT_KEY]]);
+                    let source = 'unseen_subject';
 
-                imap.search(searchCriteria, (err, results) => {
-                    currentPhase = 'search_done';
-                    if (err) {
-                        resolved = true;
-                        clearTimeout(timeout);
-                        imap.end();
-                        return resolve({ status: 'error', message: '検索エラー: ' + err.message, phase: 'search' });
+                    if (uids.length === 0) {
+                        uids = await imapSearch(imap, [['SUBJECT', OTP_SUBJECT_KEY], ['SINCE', sinceDateDaysAgo(1)]]);
+                        source = 'since_1d_subject';
                     }
 
-                    if (!results || results.length === 0) {
-                        resolved = true;
-                        clearTimeout(timeout);
-                        imap.end();
-                        return resolve({ 
-                            status: 'pending', 
-                            message: '未読メールなし',
-                            searchCriteria: JSON.stringify(searchCriteria),
-                            targetEmail: targetEmail || 'none'
+                    if (uids.length === 0) {
+                        return done({
+                            status: 'pending',
+                            message: '該当メールなし',
+                            targetEmail: targetEmail || 'none',
+                            source
                         });
                     }
 
-                    const unseenCount = results.length;
-                    const latestUid = results[results.length - 1];
-                    const fetch = imap.fetch([latestUid], { bodies: '', markSeen: false });
+                    const success = await tryOtpFromUids(imap, uids, targetEmail);
+                    if (success) {
+                        success.source = source;
+                        success.candidateCount = uids.length;
+                        return done(success);
+                    }
 
-                    fetch.on('message', (msg) => {
-                        let emailData = '';
-
-                        msg.on('body', (stream) => {
-                            stream.on('data', (chunk) => {
-                                emailData += chunk.toString('utf8');
-                            });
-                        });
-
-                        msg.once('end', async () => {
-                            try {
-                                const parsed = await simpleParser(emailData);
-                                const body = parsed.text || '';
-                                const subject = parsed.subject || '';
-                                const date = parsed.date;
-
-                                // パスコードメールかチェック
-                                if (!subject.includes('パスコード')) {
-                                    resolved = true;
-                                    clearTimeout(timeout);
-                                    imap.end();
-                                    return resolve({
-                                        status: 'pending',
-                                        message: '最新の未読メールはパスコードメールではない',
-                                        subject: subject,
-                                        unseenCount: unseenCount
-                                    });
-                                }
-
-                                // 10分以内のメールか確認
-                                const now = new Date();
-                                const ageMinutes = (now - date) / 1000 / 60;
-
-                                if (ageMinutes > 10) {
-                                    resolved = true;
-                                    clearTimeout(timeout);
-                                    imap.end();
-                                    return resolve({
-                                        status: 'pending',
-                                        message: 'パスコードが古い（10分超過）',
-                                        ageMinutes: Math.round(ageMinutes),
-                                        subject: subject
-                                    });
-                                }
-
-                                // パスコード抽出（6桁数字）
-                                const match = body.match(/【パスコード】\s*(\d{6})/) || body.match(/(\d{6})/);
-
-                                if (match) {
-                                    // 既読にする
-                                    imap.addFlags([latestUid], ['\\Seen'], () => {});
-                                    
-                                    resolved = true;
-                                    clearTimeout(timeout);
-                                    imap.end();
-                                    return resolve({
-                                        status: 'success',
-                                        code: match[1],
-                                        ageMinutes: Math.round(ageMinutes),
-                                        messageDate: date.toISOString(),
-                                        subject: subject,
-                                        unseenCount: unseenCount
-                                    });
-                                }
-
-                                resolved = true;
-                                clearTimeout(timeout);
-                                imap.end();
-                                return resolve({
-                                    status: 'error',
-                                    message: 'パスコード抽出失敗',
-                                    subject: subject,
-                                    bodyPreview: body.substring(0, 300),
-                                    unseenCount: unseenCount
-                                });
-                            } catch (parseErr) {
-                                resolved = true;
-                                clearTimeout(timeout);
-                                imap.end();
-                                return resolve({ status: 'error', message: 'メール解析エラー: ' + parseErr.message, phase: 'parse' });
-                            }
-                        });
+                    return done({
+                        status: 'pending',
+                        message: targetEmail
+                            ? `候補${uids.length}件あるが対象アドレス/有効期限内のパスコードなし`
+                            : `候補${uids.length}件あるが有効なパスコードなし`,
+                        targetEmail: targetEmail || 'none',
+                        candidateCount: uids.length,
+                        source
                     });
-
-                    fetch.once('error', (err) => {
-                        resolved = true;
-                        clearTimeout(timeout);
-                        imap.end();
-                        resolve({ status: 'error', message: 'Fetchエラー: ' + err.message, phase: 'fetch' });
-                    });
-
-                    fetch.once('end', () => {
-                        if (!resolved) {
-                            setTimeout(() => {
-                                if (!resolved) {
-                                    resolved = true;
-                                    clearTimeout(timeout);
-                                    imap.end();
-                                    resolve({ status: 'pending', message: 'メール取得完了待ち', phase: 'fetch_end' });
-                                }
-                            }, 5000);
-                        }
-                    });
-                });
+                } catch (searchErr) {
+                    return done({ status: 'error', message: searchErr.message });
+                }
             });
         });
 
