@@ -5,8 +5,14 @@ const { simpleParser } = require('mailparser');
 const app = express();
 app.use(express.json());
 
-// Zoho等は同時IMAP接続数に上限あり → 同一メールボックスの処理を直列化
+// Zoho等は同時IMAP接続数に上限あり → 同一メールボックスの処理を直列化＋クールダウン
 const mailboxChains = new Map();
+const mailboxLastDone = new Map();
+const MAILBOX_COOLDOWN_MS = 6000;
+
+function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function mailboxKey(config) {
     return `${config.host}:${config.port}:${String(config.user || '').toLowerCase()}`;
@@ -19,7 +25,16 @@ function runWithMailboxLock(config, task) {
     const slot = new Promise((resolve) => { release = resolve; });
     const chained = prev
         .catch(() => undefined)
-        .then(() => task())
+        .then(async () => {
+            const last = mailboxLastDone.get(key) || 0;
+            const waitMs = MAILBOX_COOLDOWN_MS - (Date.now() - last);
+            if (waitMs > 0) await sleep(waitMs);
+            try {
+                return await task();
+            } finally {
+                mailboxLastDone.set(key, Date.now());
+            }
+        })
         .finally(() => release());
     mailboxChains.set(key, slot);
     return chained.finally(() => {
@@ -128,9 +143,10 @@ const OTP_SUBJECT_KEY = 'パスコード';
 // OTP送信〜取得の許容窓（既読の古いOTPを拾わない）
 const MAX_AGE_MINUTES = 3;
 const MAX_AGE_GRACE_SECONDS = 45;
-const MAX_UIDS_TO_SCAN = 12;
-const REQUEST_TIMEOUT_MS = 22000;
-const IMAP_SEARCH_TIMEOUT_MS = 8000;
+const MAX_UIDS_TO_SCAN = 2;
+const REQUEST_TIMEOUT_MS = 18000;
+const IMAP_SEARCH_TIMEOUT_MS = 6000;
+const FETCH_BODY_TIMEOUT_MS = 2500;
 
 const POKEMON_FROM_HINTS = ['pokemoncenter', 'pokemon', 'ポケモン', 'pb-noreply'];
 
@@ -272,38 +288,25 @@ function capLatestUids(uids, limit = MAX_UIDS_TO_SCAN) {
 }
 
 async function gatherOtpCandidateUids(imap, notBeforeMs) {
-    const tried = [];
     const sinceBase = notBeforeMs ? sinceFromEpochMs(notBeforeMs) : sinceHoursAgo(1);
     let uids = [];
-    let source = 'none';
+    const tried = ['from_pokemon_since_login'];
+    let source = 'from_pokemon_since_login';
 
-    // 負荷軽減: ポケセンFROMのみ（旧サーバーに近い）。全受信トレイ検索はしない
     try {
         uids = await imapSearch(imap, [
             ['FROM', 'pokemoncenter-online.com'],
             ['SINCE', sinceBase]
         ]);
-        tried.push(notBeforeMs ? 'from_pokemon_since_login' : 'from_pokemon_1h');
-        source = tried[tried.length - 1];
     } catch (e) {
         tried.push('from_pokemon_fail');
+        source = 'from_pokemon_fail';
         console.log('検索スキップ: from_pokemon', e.message);
     }
 
-    if (uids.length === 0) {
-        try {
-            uids = await imapSearch(imap, ['UNSEEN', ['FROM', 'pokemoncenter-online.com']]);
-            tried.push('unseen_pokemon');
-            source = 'unseen_pokemon';
-        } catch (e) {
-            tried.push('unseen_pokemon_fail');
-        }
-    }
-
-    const capped = capLatestUids(uids, MAX_UIDS_TO_SCAN);
     return {
-        uids: capped,
-        source: source === 'none' ? tried.join(',') : source,
+        uids: capLatestUids(uids, MAX_UIDS_TO_SCAN),
+        source,
         tried,
         pokemonCount: uids.length
     };
@@ -338,7 +341,7 @@ function fetchMessage(imap, uid) {
         });
         f.once('error', (err) => finish(err));
         f.once('end', () => {
-            setTimeout(() => finish(new Error('メール本文なし')), 3000);
+            setTimeout(() => finish(new Error('メール本文なし')), FETCH_BODY_TIMEOUT_MS);
         });
     });
 }
@@ -358,11 +361,11 @@ async function tryOtpFromUids(imap, uids, targetEmail, notBeforeMs) {
     const sorted = [...uids].sort((a, b) => a - b);
     let checked = 0;
     let lastReject = 'no_match';
-    let best = null;
     let nearMiss = null;
+    const scanUids = sorted.slice(-MAX_UIDS_TO_SCAN);
 
-    for (let i = sorted.length - 1; i >= 0; i--) {
-        const uid = sorted[i];
+    for (let i = scanUids.length - 1; i >= 0; i--) {
+        const uid = scanUids[i];
         let parsed;
         try {
             const msg = await fetchMessage(imap, uid);
@@ -370,7 +373,6 @@ async function tryOtpFromUids(imap, uids, targetEmail, notBeforeMs) {
         } catch (e) {
             continue;
         }
-        if (checked >= MAX_UIDS_TO_SCAN) break;
         checked++;
         const subject = parsed.subject || '';
         if (!looksLikePokemonOtp(parsed)) {
@@ -417,28 +419,14 @@ async function tryOtpFromUids(imap, uids, targetEmail, notBeforeMs) {
             continue;
         }
 
-        const candidate = {
-            code,
-            date,
-            ageMinutes,
-            subject,
-            uid,
-            matchedTo: [...collectAddresses(parsed)].filter((a) => a === target)
-        };
-        if (!best || date.getTime() > best.date.getTime()) {
-            best = candidate;
-        }
-    }
-
-    if (best) {
-        imap.addFlags([best.uid], ['\\Seen'], () => {});
+        imap.addFlags([uid], ['\\Seen'], () => {});
         return {
             status: 'success',
-            code: best.code,
-            ageMinutes: Math.round(best.ageMinutes * 10) / 10,
-            messageDate: best.date.toISOString(),
-            subject: best.subject,
-            matchedUid: best.uid,
+            code,
+            ageMinutes: Math.round(ageMinutes * 10) / 10,
+            messageDate: date.toISOString(),
+            subject,
+            matchedUid: uid,
             checkedMessages: checked,
             targetEmail: target
         };
@@ -460,13 +448,14 @@ function fetchOTP(config, targetEmail, notBeforeMs) {
             resolved = true;
             clearTimeout(timeout);
             try { imap.end(); } catch (e) { /* ignore */ }
-            resolve(result);
+            setTimeout(() => resolve(result), 400);
+            return;
         };
 
         console.log('IMAP接続開始:', config.host, config.port, config.user, 'target:', targetEmail || 'none', 'notBefore:', notBeforeMs || 'none');
 
         const timeout = setTimeout(() => {
-            done({ status: 'pending', message: 'タイムアウト（28秒）', phase: 'timeout' });
+            done({ status: 'pending', message: 'タイムアウト（18秒）', phase: 'timeout' });
         }, REQUEST_TIMEOUT_MS);
 
         imap.once('error', (err) => {
