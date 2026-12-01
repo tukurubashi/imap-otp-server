@@ -98,6 +98,7 @@ app.all('/api/regurl', async (req, res) => {
 const OTP_SUBJECT_KEY = 'パスコード';
 // OTP送信〜取得の許容窓（既読の古いOTPを拾わない）
 const MAX_AGE_MINUTES = 3;
+const MAX_AGE_GRACE_SECONDS = 45;
 const MAX_UIDS_TO_SCAN = 50;
 const REQUEST_TIMEOUT_MS = 28000;
 const IMAP_SEARCH_TIMEOUT_MS = 12000;
@@ -147,7 +148,26 @@ function emailMatchesTarget(parsed, targetEmail) {
     const t = normalizeEmail(targetEmail);
     if (!t) return false;
     const addrs = collectAddresses(parsed);
-    return addrs.has(t);
+    if (addrs.has(t)) return true;
+
+    if (parsed.to && parsed.to.text && parsed.to.text.toLowerCase().includes(t)) {
+        return true;
+    }
+
+    if (parsed.headers && typeof parsed.headers.forEach === 'function') {
+        let headerHit = false;
+        parsed.headers.forEach((value) => {
+            if (headerHit || value == null) return;
+            if (String(value).toLowerCase().includes(t)) headerHit = true;
+        });
+        if (headerHit) return true;
+    }
+    return false;
+}
+
+function isWithinOtpAge(date) {
+    const ageSec = (Date.now() - date.getTime()) / 1000;
+    return ageSec >= 0 && ageSec <= MAX_AGE_MINUTES * 60 + MAX_AGE_GRACE_SECONDS;
 }
 
 function extractOtpCode(body) {
@@ -160,8 +180,14 @@ function extractOtpCode(body) {
 
 function normalizeBody(parsed) {
     let body = parsed.text || '';
-    if (!body && parsed.html) {
-        body = String(parsed.html).replace(/<[^>]+>/g, ' ');
+    if ((!body || body.length < 16) && parsed.html) {
+        body = String(parsed.html)
+            .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+            .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+            .replace(/<[^>]+>/g, ' ')
+            .replace(/&nbsp;/gi, ' ')
+            .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(parseInt(n, 10)))
+            .replace(/\s+/g, ' ');
     }
     return body;
 }
@@ -208,16 +234,27 @@ function capLatestUids(uids, limit = MAX_UIDS_TO_SCAN) {
 async function gatherOtpCandidateUids(imap) {
     const tried = [];
     const merge = new Set();
+    let pokemonUids = [];
 
-    // 既読OTPを拾うため、UNSEENより先に「直近＋ポケセンFROM」を必ず含める
+    try {
+        pokemonUids = await imapSearch(imap, [
+            ['FROM', 'pokemoncenter-online.com'],
+            ['SINCE', sinceHoursAgo(1)]
+        ]);
+        tried.push('from_pokemon_1h');
+        pokemonUids.forEach((uid) => merge.add(uid));
+    } catch (e) {
+        tried.push('from_pokemon_1h_fail');
+        console.log('検索スキップ: from_pokemon_1h', e.message);
+    }
+
     const attempts = [
-        { criteria: [['FROM', 'pokemoncenter-online.com'], ['SINCE', sinceHoursAgo(1)]], source: 'from_pokemon_1h' },
         { criteria: [['SINCE', sinceHoursAgo(1)]], source: 'since_1h_all' },
         { criteria: ['UNSEEN'], source: 'unseen_all' },
         { criteria: ['UNSEEN', ['FROM', 'pokemoncenter']], source: 'unseen_from_pokemoncenter' }
     ];
 
-    let primarySource = 'none';
+    let primarySource = pokemonUids.length ? 'from_pokemon_1h' : 'none';
     for (const attempt of attempts) {
         tried.push(attempt.source);
         try {
@@ -231,10 +268,17 @@ async function gatherOtpCandidateUids(imap) {
         }
     }
 
+    const prioritized = [
+        ...capLatestUids(pokemonUids, 30),
+        ...capLatestUids([...merge], 50)
+    ];
+    const uids = [...new Set(prioritized)];
+
     return {
-        uids: capLatestUids([...merge]),
+        uids: uids.slice(-MAX_UIDS_TO_SCAN),
         source: primarySource === 'none' ? tried[tried.length - 1] : primarySource,
-        tried
+        tried,
+        pokemonCount: pokemonUids.length
     };
 }
 
@@ -288,6 +332,7 @@ async function tryOtpFromUids(imap, uids, targetEmail) {
     let checked = 0;
     let lastReject = 'no_match';
     let best = null;
+    let nearMiss = null;
 
     for (let i = sorted.length - 1; i >= 0; i--) {
         const uid = sorted[i];
@@ -305,19 +350,25 @@ async function tryOtpFromUids(imap, uids, targetEmail) {
             continue;
         }
 
-        if (!emailMatchesTarget(parsed, targetEmail)) {
-            lastReject = 'email_mismatch';
-            continue;
-        }
-
         const date = parsed.date ? new Date(parsed.date) : null;
         if (!date || Number.isNaN(date.getTime())) {
             lastReject = 'no_date';
             continue;
         }
         const ageMinutes = (Date.now() - date.getTime()) / 1000 / 60;
-        if (ageMinutes > MAX_AGE_MINUTES || ageMinutes < 0) {
+        if (!isWithinOtpAge(date)) {
             lastReject = `too_old_${Math.round(ageMinutes * 10) / 10}m_limit${MAX_AGE_MINUTES}m`;
+            continue;
+        }
+
+        if (!emailMatchesTarget(parsed, targetEmail)) {
+            lastReject = 'email_mismatch';
+            nearMiss = {
+                subject,
+                ageMinutes: Math.round(ageMinutes * 10) / 10,
+                recipients: [...collectAddresses(parsed)].slice(0, 5),
+                toText: parsed.to && parsed.to.text ? parsed.to.text : ''
+            };
             continue;
         }
 
@@ -325,6 +376,11 @@ async function tryOtpFromUids(imap, uids, targetEmail) {
         const code = extractOtpCode(body);
         if (!code) {
             lastReject = 'no_code_in_body';
+            nearMiss = {
+                subject,
+                ageMinutes: Math.round(ageMinutes * 10) / 10,
+                bodyPreview: body.substring(0, 120)
+            };
             continue;
         }
 
@@ -354,7 +410,12 @@ async function tryOtpFromUids(imap, uids, targetEmail) {
             targetEmail: target
         };
     }
-    return { _reject: lastReject, checkedMessages: checked, targetEmail: target };
+    return {
+        _reject: lastReject,
+        checkedMessages: checked,
+        targetEmail: target,
+        nearMiss
+    };
 }
 
 function fetchOTP(config, targetEmail) {
@@ -424,7 +485,9 @@ function fetchOTP(config, targetEmail) {
                         source,
                         inboxTotal: boxInfo.total,
                         inboxUnseen: boxInfo.unseen,
-                        lastReject: rejectHint
+                        lastReject: rejectHint,
+                        nearMiss: success && success.nearMiss ? success.nearMiss : undefined,
+                        pokemonCount: gathered.pokemonCount
                     });
                 } catch (searchErr) {
                     return done({ status: 'error', message: searchErr.message, inboxTotal: boxInfo.total });
