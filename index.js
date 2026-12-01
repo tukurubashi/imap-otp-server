@@ -143,7 +143,7 @@ const OTP_SUBJECT_KEY = 'パスコード';
 // OTP送信〜取得の許容窓（メール記載の5分に合わせる）
 const MAX_AGE_MINUTES = 5;
 const MAX_AGE_GRACE_SECONDS = 30;
-const MAX_UIDS_TO_SCAN = 10;
+const MAX_UIDS_TO_SCAN = 20;
 const REQUEST_TIMEOUT_MS = 28000;
 const IMAP_SEARCH_TIMEOUT_MS = 12000;
 const FETCH_BODY_TIMEOUT_MS = 3000;
@@ -276,10 +276,12 @@ function sinceFromEpochMs(ms) {
     return d;
 }
 
-// ログインクリックより前のOTPは採用しない（時計ずれ2秒だけ許容）
+// 前回ログインのOTP（数十秒以上前）を除外しつつ、数秒の時計ずれは許容
 function isAfterLoginRequest(date, notBeforeMs) {
     if (!notBeforeMs) return true;
-    return date.getTime() >= notBeforeMs - 2000;
+    const mailMs = date.getTime();
+    if (mailMs < notBeforeMs - 90000) return false;
+    return mailMs >= notBeforeMs - 12000;
 }
 
 function capLatestUids(uids, limit = MAX_UIDS_TO_SCAN) {
