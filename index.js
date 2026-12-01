@@ -143,8 +143,11 @@ const OTP_SUBJECT_KEY = 'パスコード';
 // OTP送信〜取得の許容窓（既読の古いOTPを拾わない）
 const MAX_AGE_MINUTES = 3;
 const MAX_AGE_GRACE_SECONDS = 45;
-const MAX_UIDS_TO_SCAN = 2;
-const REQUEST_TIMEOUT_MS = 18000;
+// 検索で拾うポケセン系UIDの上限（受信全体ではなく FROM 絞り込み後）
+const SEARCH_UID_CAP = 40;
+// 1リクエストあたりの本文取得上限（見つかったら即終了）
+const MAX_BODY_FETCHES = 12;
+const REQUEST_TIMEOUT_MS = 22000;
 const IMAP_SEARCH_TIMEOUT_MS = 6000;
 const FETCH_BODY_TIMEOUT_MS = 2500;
 
@@ -281,7 +284,7 @@ function isAfterLoginRequest(date, notBeforeMs) {
     return date.getTime() >= notBeforeMs - 8000;
 }
 
-function capLatestUids(uids, limit = MAX_UIDS_TO_SCAN) {
+function capLatestUids(uids, limit = SEARCH_UID_CAP) {
     const sorted = [...uids].sort((a, b) => a - b);
     if (sorted.length <= limit) return sorted;
     return sorted.slice(-limit);
@@ -290,22 +293,56 @@ function capLatestUids(uids, limit = MAX_UIDS_TO_SCAN) {
 async function gatherOtpCandidateUids(imap, notBeforeMs) {
     const sinceBase = notBeforeMs ? sinceFromEpochMs(notBeforeMs) : sinceHoursAgo(1);
     let uids = [];
-    const tried = ['from_pokemon_since_login'];
+    const tried = [];
     let source = 'from_pokemon_since_login';
 
-    try {
-        uids = await imapSearch(imap, [
-            ['FROM', 'pokemoncenter-online.com'],
-            ['SINCE', sinceBase]
-        ]);
-    } catch (e) {
-        tried.push('from_pokemon_fail');
+    const criteriaSets = [
+        {
+            key: 'from_pokemon_subject_since',
+            criteria: [
+                ['FROM', 'pokemoncenter-online.com'],
+                ['SUBJECT', 'パスコード'],
+                ['SINCE', sinceBase]
+            ]
+        },
+        {
+            key: 'from_pokemon_login_subject_since',
+            criteria: [
+                ['FROM', 'pokemoncenter-online.com'],
+                ['SUBJECT', 'ログイン'],
+                ['SINCE', sinceBase]
+            ]
+        },
+        {
+            key: 'from_pokemon_since_login',
+            criteria: [
+                ['FROM', 'pokemoncenter-online.com'],
+                ['SINCE', sinceBase]
+            ]
+        }
+    ];
+
+    for (const set of criteriaSets) {
+        tried.push(set.key);
+        try {
+            const found = await imapSearch(imap, set.criteria);
+            if (found.length > 0) {
+                uids = found;
+                source = set.key;
+                break;
+            }
+        } catch (e) {
+            console.log('検索スキップ:', set.key, e.message);
+        }
+    }
+
+    if (uids.length === 0) {
         source = 'from_pokemon_fail';
-        console.log('検索スキップ: from_pokemon', e.message);
+        tried.push('from_pokemon_fail');
     }
 
     return {
-        uids: capLatestUids(uids, MAX_UIDS_TO_SCAN),
+        uids: capLatestUids(uids, SEARCH_UID_CAP),
         source,
         tried,
         pokemonCount: uids.length
@@ -362,10 +399,13 @@ async function tryOtpFromUids(imap, uids, targetEmail, notBeforeMs) {
     let checked = 0;
     let lastReject = 'no_match';
     let nearMiss = null;
-    const scanUids = sorted.slice(-MAX_UIDS_TO_SCAN);
 
-    for (let i = scanUids.length - 1; i >= 0; i--) {
-        const uid = scanUids[i];
+    for (let i = sorted.length - 1; i >= 0; i--) {
+        if (checked >= MAX_BODY_FETCHES) {
+            lastReject = `scan_limit_${MAX_BODY_FETCHES}`;
+            break;
+        }
+        const uid = sorted[i];
         let parsed;
         try {
             const msg = await fetchMessage(imap, uid);
@@ -455,7 +495,7 @@ function fetchOTP(config, targetEmail, notBeforeMs) {
         console.log('IMAP接続開始:', config.host, config.port, config.user, 'target:', targetEmail || 'none', 'notBefore:', notBeforeMs || 'none');
 
         const timeout = setTimeout(() => {
-            done({ status: 'pending', message: 'タイムアウト（18秒）', phase: 'timeout' });
+            done({ status: 'pending', message: 'タイムアウト（22秒）', phase: 'timeout' });
         }, REQUEST_TIMEOUT_MS);
 
         imap.once('error', (err) => {
@@ -511,11 +551,13 @@ function fetchOTP(config, targetEmail, notBeforeMs) {
                     }
 
                     const rejectHint = success && success._reject ? success._reject : 'no_match';
+                    const bodyChecked = success && success.checkedMessages != null ? success.checkedMessages : 0;
                     return done({
                         status: 'pending',
-                        message: `候補${uids.length}件スキャンしたが有効なパスコードなし (${rejectHint})`,
+                        message: `ポケセン候補${uids.length}件のうち本文${bodyChecked}通確認・有効OTPなし (${rejectHint})`,
                         targetEmail: targetEmail || 'none',
                         candidateCount: uids.length,
+                        bodyChecked,
                         source,
                         inboxTotal: boxInfo.total,
                         inboxUnseen: boxInfo.unseen,
