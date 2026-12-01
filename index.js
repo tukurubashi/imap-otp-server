@@ -143,7 +143,7 @@ const OTP_SUBJECT_KEY = 'パスコード';
 // OTP送信〜取得の許容窓（既読の古いOTPを拾わない）
 const MAX_AGE_MINUTES = 3;
 const MAX_AGE_GRACE_SECONDS = 45;
-const MAX_UIDS_TO_SCAN = 10;
+const MAX_UIDS_TO_SCAN = 5;
 const REQUEST_TIMEOUT_MS = 28000;
 const IMAP_SEARCH_TIMEOUT_MS = 12000;
 const FETCH_BODY_TIMEOUT_MS = 3000;
@@ -288,55 +288,23 @@ function capLatestUids(uids, limit = MAX_UIDS_TO_SCAN) {
 }
 
 async function gatherOtpCandidateUids(imap, notBeforeMs) {
-    const tried = [];
-    const merge = new Set();
-    let pokemonUids = [];
-    const sinceBase = notBeforeMs ? sinceFromEpochMs(notBeforeMs) : sinceHoursAgo(1);
+    const source = 'unseen_subject_passcode';
+    const tried = [source];
+    let uids = [];
 
     try {
-        pokemonUids = await imapSearch(imap, [
-            ['FROM', 'pokemoncenter-online.com'],
-            ['SINCE', sinceBase]
-        ]);
-        tried.push('from_pokemon_1h');
-        pokemonUids.forEach((uid) => merge.add(uid));
+        uids = await imapSearch(imap, ['UNSEEN', ['SUBJECT', OTP_SUBJECT_KEY]]);
     } catch (e) {
-        tried.push('from_pokemon_1h_fail');
-        console.log('検索スキップ: from_pokemon_1h', e.message);
+        tried.push('unseen_subject_fail');
+        console.log('検索スキップ:', source, e.message);
     }
-
-    const attempts = [
-        { criteria: [['SINCE', sinceBase]], source: notBeforeMs ? 'since_login' : 'since_1h_all' },
-        { criteria: ['UNSEEN', ['FROM', 'pokemoncenter-online.com']], source: 'unseen_pokemon' },
-        { criteria: ['UNSEEN'], source: 'unseen_all' },
-        { criteria: ['UNSEEN', ['FROM', 'pokemoncenter']], source: 'unseen_from_pokemoncenter' }
-    ];
-
-    let primarySource = pokemonUids.length ? 'from_pokemon_1h' : 'none';
-    for (const attempt of attempts) {
-        tried.push(attempt.source);
-        try {
-            const found = await imapSearch(imap, attempt.criteria);
-            if (found.length > 0) {
-                found.forEach((uid) => merge.add(uid));
-                if (primarySource === 'none') primarySource = attempt.source;
-            }
-        } catch (e) {
-            console.log('検索スキップ:', attempt.source, e.message);
-        }
-    }
-
-    const prioritized = [
-        ...capLatestUids(pokemonUids, MAX_UIDS_TO_SCAN),
-        ...capLatestUids([...merge], MAX_UIDS_TO_SCAN)
-    ];
-    const uids = [...new Set(prioritized)];
 
     return {
-        uids: uids.slice(-MAX_UIDS_TO_SCAN),
-        source: primarySource === 'none' ? tried[tried.length - 1] : primarySource,
+        uids: capLatestUids(uids, MAX_UIDS_TO_SCAN),
+        source,
         tried,
-        pokemonCount: pokemonUids.length
+        pokemonCount: uids.length,
+        notBefore: notBeforeMs || undefined
     };
 }
 
