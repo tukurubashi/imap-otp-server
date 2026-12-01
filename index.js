@@ -24,7 +24,8 @@ app.get('/', (req, res) => {
 // OTP取得エンドポイント
 app.all('/api/otp', async (req, res) => {
     const params = req.method === 'POST' ? req.body : req.query;
-    const { host, port, user, pass, security, targetEmail } = params;
+    const { host, port, user, pass, security, targetEmail, notBefore } = params;
+    const notBeforeMs = notBefore ? parseInt(notBefore, 10) : 0;
 
     if (!host || !port || !user || !pass) {
         return res.json({
@@ -51,7 +52,7 @@ app.all('/api/otp', async (req, res) => {
     };
 
     try {
-        const result = await fetchOTP(imapConfig, String(targetEmail).trim());
+        const result = await fetchOTP(imapConfig, String(targetEmail).trim(), notBeforeMs);
         return res.json(result);
     } catch (err) {
         return res.json({
@@ -225,21 +226,33 @@ function sinceHoursAgo(hours) {
     return d;
 }
 
+function sinceFromEpochMs(ms) {
+    const d = new Date(ms);
+    d.setSeconds(d.getSeconds() - 10);
+    return d;
+}
+
+function isAfterLoginRequest(date, notBeforeMs) {
+    if (!notBeforeMs) return true;
+    return date.getTime() >= notBeforeMs - 8000;
+}
+
 function capLatestUids(uids, limit = MAX_UIDS_TO_SCAN) {
     const sorted = [...uids].sort((a, b) => a - b);
     if (sorted.length <= limit) return sorted;
     return sorted.slice(-limit);
 }
 
-async function gatherOtpCandidateUids(imap) {
+async function gatherOtpCandidateUids(imap, notBeforeMs) {
     const tried = [];
     const merge = new Set();
     let pokemonUids = [];
+    const sinceBase = notBeforeMs ? sinceFromEpochMs(notBeforeMs) : sinceHoursAgo(1);
 
     try {
         pokemonUids = await imapSearch(imap, [
             ['FROM', 'pokemoncenter-online.com'],
-            ['SINCE', sinceHoursAgo(1)]
+            ['SINCE', sinceBase]
         ]);
         tried.push('from_pokemon_1h');
         pokemonUids.forEach((uid) => merge.add(uid));
@@ -249,7 +262,8 @@ async function gatherOtpCandidateUids(imap) {
     }
 
     const attempts = [
-        { criteria: [['SINCE', sinceHoursAgo(1)]], source: 'since_1h_all' },
+        { criteria: [['SINCE', sinceBase]], source: notBeforeMs ? 'since_login' : 'since_1h_all' },
+        { criteria: ['UNSEEN', ['FROM', 'pokemoncenter-online.com']], source: 'unseen_pokemon' },
         { criteria: ['UNSEEN'], source: 'unseen_all' },
         { criteria: ['UNSEEN', ['FROM', 'pokemoncenter']], source: 'unseen_from_pokemoncenter' }
     ];
@@ -322,7 +336,7 @@ function sinceDateDaysAgo(days) {
     return d;
 }
 
-async function tryOtpFromUids(imap, uids, targetEmail) {
+async function tryOtpFromUids(imap, uids, targetEmail, notBeforeMs) {
     const target = normalizeEmail(targetEmail);
     if (!target) {
         return { _reject: 'target_email_required' };
@@ -355,6 +369,11 @@ async function tryOtpFromUids(imap, uids, targetEmail) {
             lastReject = 'no_date';
             continue;
         }
+        if (!isAfterLoginRequest(date, notBeforeMs)) {
+            lastReject = 'before_login';
+            continue;
+        }
+
         const ageMinutes = (Date.now() - date.getTime()) / 1000 / 60;
         if (!isWithinOtpAge(date)) {
             lastReject = `too_old_${Math.round(ageMinutes * 10) / 10}m_limit${MAX_AGE_MINUTES}m`;
@@ -418,7 +437,7 @@ async function tryOtpFromUids(imap, uids, targetEmail) {
     };
 }
 
-function fetchOTP(config, targetEmail) {
+function fetchOTP(config, targetEmail, notBeforeMs) {
     return new Promise((resolve) => {
         const imap = new Imap(config);
         let resolved = false;
@@ -430,7 +449,7 @@ function fetchOTP(config, targetEmail) {
             resolve(result);
         };
 
-        console.log('IMAP接続開始:', config.host, config.port, config.user, 'target:', targetEmail || 'none');
+        console.log('IMAP接続開始:', config.host, config.port, config.user, 'target:', targetEmail || 'none', 'notBefore:', notBeforeMs || 'none');
 
         const timeout = setTimeout(() => {
             done({ status: 'pending', message: 'タイムアウト（28秒）', phase: 'timeout' });
@@ -452,23 +471,26 @@ function fetchOTP(config, targetEmail) {
                 };
 
                 try {
-                    const gathered = await gatherOtpCandidateUids(imap);
+                    const gathered = await gatherOtpCandidateUids(imap, notBeforeMs);
                     const uids = gathered.uids;
                     const source = gathered.source;
 
                     if (uids.length === 0) {
                         return done({
                             status: 'pending',
-                            message: '該当メールなし（Zoho受信トレイにポケセンOTPが見えない可能性）',
+                            message: notBeforeMs
+                                ? 'ログイン後のOTPメール待ち'
+                                : '該当メールなし（Zoho受信トレイにポケセンOTPが見えない可能性）',
                             targetEmail: targetEmail || 'none',
                             source,
                             inboxTotal: boxInfo.total,
                             inboxUnseen: boxInfo.unseen,
-                            searchTried: gathered.tried.join(',')
+                            searchTried: gathered.tried.join(','),
+                            notBefore: notBeforeMs || undefined
                         });
                     }
 
-                    const success = await tryOtpFromUids(imap, uids, targetEmail);
+                    const success = await tryOtpFromUids(imap, uids, targetEmail, notBeforeMs);
                     if (success && success.status === 'success') {
                         success.source = source;
                         success.candidateCount = uids.length;
@@ -487,7 +509,8 @@ function fetchOTP(config, targetEmail) {
                         inboxUnseen: boxInfo.unseen,
                         lastReject: rejectHint,
                         nearMiss: success && success.nearMiss ? success.nearMiss : undefined,
-                        pokemonCount: gathered.pokemonCount
+                        pokemonCount: gathered.pokemonCount,
+                        notBefore: notBeforeMs || undefined
                     });
                 } catch (searchErr) {
                     return done({ status: 'error', message: searchErr.message, inboxTotal: boxInfo.total });
