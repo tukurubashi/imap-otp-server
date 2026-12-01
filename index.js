@@ -5,6 +5,30 @@ const { simpleParser } = require('mailparser');
 const app = express();
 app.use(express.json());
 
+// Zoho等は同時IMAP接続数に上限あり → 同一メールボックスの処理を直列化
+const mailboxChains = new Map();
+
+function mailboxKey(config) {
+    return `${config.host}:${config.port}:${String(config.user || '').toLowerCase()}`;
+}
+
+function runWithMailboxLock(config, task) {
+    const key = mailboxKey(config);
+    const prev = mailboxChains.get(key) || Promise.resolve();
+    let release;
+    const slot = new Promise((resolve) => { release = resolve; });
+    const chained = prev
+        .catch(() => undefined)
+        .then(() => task())
+        .finally(() => release());
+    mailboxChains.set(key, slot);
+    return chained.finally(() => {
+        if (mailboxChains.get(key) === slot) {
+            mailboxChains.delete(key);
+        }
+    });
+}
+
 // CORS対応
 app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -47,12 +71,14 @@ app.all('/api/otp', async (req, res) => {
         port: parseInt(port, 10),
         tls: security === 'SSL/TLS' || security === 'ssl' || security === 'tls' || port === '993',
         tlsOptions: { rejectUnauthorized: false },
-        authTimeout: 15000,
-        connTimeout: 15000
+        authTimeout: 20000,
+        connTimeout: 20000
     };
 
     try {
-        const result = await fetchOTP(imapConfig, String(targetEmail).trim(), notBeforeMs);
+        const result = await runWithMailboxLock(imapConfig, () =>
+            fetchOTP(imapConfig, String(targetEmail).trim(), notBeforeMs)
+        );
         return res.json(result);
     } catch (err) {
         return res.json({
@@ -86,7 +112,9 @@ app.all('/api/regurl', async (req, res) => {
     };
 
     try {
-        const result = await fetchRegUrl(imapConfig, targetEmail);
+        const result = await runWithMailboxLock(imapConfig, () =>
+            fetchRegUrl(imapConfig, targetEmail)
+        );
         return res.json(result);
     } catch (err) {
         return res.json({
@@ -100,9 +128,9 @@ const OTP_SUBJECT_KEY = 'パスコード';
 // OTP送信〜取得の許容窓（既読の古いOTPを拾わない）
 const MAX_AGE_MINUTES = 3;
 const MAX_AGE_GRACE_SECONDS = 45;
-const MAX_UIDS_TO_SCAN = 50;
-const REQUEST_TIMEOUT_MS = 28000;
-const IMAP_SEARCH_TIMEOUT_MS = 12000;
+const MAX_UIDS_TO_SCAN = 12;
+const REQUEST_TIMEOUT_MS = 22000;
+const IMAP_SEARCH_TIMEOUT_MS = 8000;
 
 const POKEMON_FROM_HINTS = ['pokemoncenter', 'pokemon', 'ポケモン', 'pb-noreply'];
 
@@ -245,54 +273,39 @@ function capLatestUids(uids, limit = MAX_UIDS_TO_SCAN) {
 
 async function gatherOtpCandidateUids(imap, notBeforeMs) {
     const tried = [];
-    const merge = new Set();
-    let pokemonUids = [];
     const sinceBase = notBeforeMs ? sinceFromEpochMs(notBeforeMs) : sinceHoursAgo(1);
+    let uids = [];
+    let source = 'none';
 
+    // 負荷軽減: ポケセンFROMのみ（旧サーバーに近い）。全受信トレイ検索はしない
     try {
-        pokemonUids = await imapSearch(imap, [
+        uids = await imapSearch(imap, [
             ['FROM', 'pokemoncenter-online.com'],
             ['SINCE', sinceBase]
         ]);
-        tried.push('from_pokemon_1h');
-        pokemonUids.forEach((uid) => merge.add(uid));
+        tried.push(notBeforeMs ? 'from_pokemon_since_login' : 'from_pokemon_1h');
+        source = tried[tried.length - 1];
     } catch (e) {
-        tried.push('from_pokemon_1h_fail');
-        console.log('検索スキップ: from_pokemon_1h', e.message);
+        tried.push('from_pokemon_fail');
+        console.log('検索スキップ: from_pokemon', e.message);
     }
 
-    const attempts = [
-        { criteria: [['SINCE', sinceBase]], source: notBeforeMs ? 'since_login' : 'since_1h_all' },
-        { criteria: ['UNSEEN', ['FROM', 'pokemoncenter-online.com']], source: 'unseen_pokemon' },
-        { criteria: ['UNSEEN'], source: 'unseen_all' },
-        { criteria: ['UNSEEN', ['FROM', 'pokemoncenter']], source: 'unseen_from_pokemoncenter' }
-    ];
-
-    let primarySource = pokemonUids.length ? 'from_pokemon_1h' : 'none';
-    for (const attempt of attempts) {
-        tried.push(attempt.source);
+    if (uids.length === 0) {
         try {
-            const found = await imapSearch(imap, attempt.criteria);
-            if (found.length > 0) {
-                found.forEach((uid) => merge.add(uid));
-                if (primarySource === 'none') primarySource = attempt.source;
-            }
+            uids = await imapSearch(imap, ['UNSEEN', ['FROM', 'pokemoncenter-online.com']]);
+            tried.push('unseen_pokemon');
+            source = 'unseen_pokemon';
         } catch (e) {
-            console.log('検索スキップ:', attempt.source, e.message);
+            tried.push('unseen_pokemon_fail');
         }
     }
 
-    const prioritized = [
-        ...capLatestUids(pokemonUids, 30),
-        ...capLatestUids([...merge], 50)
-    ];
-    const uids = [...new Set(prioritized)];
-
+    const capped = capLatestUids(uids, MAX_UIDS_TO_SCAN);
     return {
-        uids: uids.slice(-MAX_UIDS_TO_SCAN),
-        source: primarySource === 'none' ? tried[tried.length - 1] : primarySource,
+        uids: capped,
+        source: source === 'none' ? tried.join(',') : source,
         tried,
-        pokemonCount: pokemonUids.length
+        pokemonCount: uids.length
     };
 }
 
@@ -357,6 +370,7 @@ async function tryOtpFromUids(imap, uids, targetEmail, notBeforeMs) {
         } catch (e) {
             continue;
         }
+        if (checked >= MAX_UIDS_TO_SCAN) break;
         checked++;
         const subject = parsed.subject || '';
         if (!looksLikePokemonOtp(parsed)) {
@@ -462,7 +476,16 @@ function fetchOTP(config, targetEmail, notBeforeMs) {
         imap.once('ready', () => {
             imap.openBox('INBOX', false, async (err, box) => {
                 if (err) {
-                    return done({ status: 'error', message: 'INBOX開けない: ' + err.message });
+                    const msg = err.message || String(err);
+                    const concurrent = /SELECT failed|UNAVAILABLE|maximum|too many|limit/i.test(msg);
+                    return done({
+                        status: concurrent ? 'pending' : 'error',
+                        message: concurrent
+                            ? `INBOX混雑（同時接続上限）: ${msg}`
+                            : 'INBOX開けない: ' + msg,
+                        phase: 'openbox',
+                        retryAfterSec: concurrent ? 15 : undefined
+                    });
                 }
 
                 const boxInfo = {
@@ -790,7 +813,9 @@ app.all('/api/emailchange', async (req, res) => {
     };
 
     try {
-        const result = await fetchEmailChangeUrl(imapConfig, email);
+        const result = await runWithMailboxLock(imapConfig, () =>
+            fetchEmailChangeUrl(imapConfig, email)
+        );
         return res.json(result);
     } catch (err) {
         return res.json({
@@ -999,7 +1024,9 @@ app.all('/api/emailchangecomplete', async (req, res) => {
     };
 
     try {
-        const result = await fetchEmailChangeComplete(imapConfig, email);
+        const result = await runWithMailboxLock(imapConfig, () =>
+            fetchEmailChangeComplete(imapConfig, email)
+        );
         return res.json(result);
     } catch (err) {
         return res.json({
