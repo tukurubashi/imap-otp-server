@@ -143,8 +143,8 @@ const OTP_SUBJECT_KEY = 'パスコード';
 // OTP送信〜取得の許容窓（メール記載の5分に合わせる）
 const MAX_AGE_MINUTES = 5;
 const MAX_AGE_GRACE_SECONDS = 30;
-const MAX_UIDS_TO_SCAN = 20;
-const REQUEST_TIMEOUT_MS = 28000;
+const MAX_UIDS_TO_SCAN = 50;
+const REQUEST_TIMEOUT_MS = 45000;
 const IMAP_SEARCH_TIMEOUT_MS = 12000;
 const FETCH_BODY_TIMEOUT_MS = 3000;
 
@@ -296,34 +296,38 @@ async function gatherOtpCandidateUids(imap, notBeforeMs) {
     let source = 'none';
     const sinceBase = notBeforeMs ? sinceFromEpochMs(notBeforeMs) : sinceHoursAgo(1);
 
-    // 未読2584件などの山を避ける: ログイン直後(SINCE) + 件名「パスコード」1回だけ
-    const primary = {
-        key: 'since_subject_passcode',
-        criteria: [['SUBJECT', OTP_SUBJECT_KEY], ['SINCE', sinceBase]]
-    };
-    tried.push(primary.key);
-    try {
-        uids = await imapSearch(imap, primary.criteria);
-        if (uids.length > 0) source = primary.key;
-    } catch (e) {
-        console.log('検索スキップ:', primary.key, e.message);
-    }
+  const plans = [
+        {
+            key: 'unseen_subject_passcode',
+            criteria: ['UNSEEN', ['SUBJECT', OTP_SUBJECT_KEY]],
+            stopWhenFound: true
+        },
+        {
+            key: 'unseen_subject_since',
+            criteria: notBeforeMs
+                ? ['UNSEEN', ['SUBJECT', OTP_SUBJECT_KEY], ['SINCE', sinceBase]]
+                : null,
+            stopWhenFound: true
+        },
+        {
+            key: 'since_subject_passcode',
+            criteria: [['SUBJECT', OTP_SUBJECT_KEY], ['SINCE', sinceBase]],
+            stopWhenFound: true
+        }
+    ];
 
-    // 0件だけ未読+件名+SINCE（届き待ち・未読の山はSINCEで切る）
-    if (uids.length === 0) {
-        const waitCriteria = notBeforeMs
-            ? ['UNSEEN', ['SUBJECT', OTP_SUBJECT_KEY], ['SINCE', sinceBase]]
-            : ['UNSEEN', ['SUBJECT', OTP_SUBJECT_KEY]];
-        const wait = {
-            key: notBeforeMs ? 'unseen_subject_since' : 'unseen_subject_passcode',
-            criteria: waitCriteria
-        };
-        tried.push(wait.key);
+    for (const plan of plans) {
+        if (!plan.criteria) continue;
+        tried.push(plan.key);
         try {
-            uids = await imapSearch(imap, wait.criteria);
-            if (uids.length > 0) source = wait.key;
+            const found = await imapSearch(imap, plan.criteria);
+            if (found.length > 0) {
+                uids = found;
+                source = plan.key;
+                if (plan.stopWhenFound) break;
+            }
         } catch (e) {
-            console.log('検索スキップ:', wait.key, e.message);
+            console.log('検索スキップ:', plan.key, e.message);
         }
     }
 
@@ -411,10 +415,6 @@ async function tryOtpFromUids(imap, uids, targetEmail, notBeforeMs) {
             lastReject = 'no_date';
             continue;
         }
-        if (!isAfterLoginRequest(date, notBeforeMs)) {
-            lastReject = 'before_login';
-            continue;
-        }
 
         const ageMinutes = (Date.now() - date.getTime()) / 1000 / 60;
         if (!isWithinOtpAge(date)) {
@@ -456,6 +456,17 @@ async function tryOtpFromUids(imap, uids, targetEmail, notBeforeMs) {
         if (!best || date.getTime() > best.date.getTime()) {
             best = candidate;
         }
+    }
+
+    if (best && notBeforeMs && !isAfterLoginRequest(best.date, notBeforeMs)) {
+        nearMiss = {
+            subject: best.subject,
+            ageMinutes: Math.round(best.ageMinutes * 10) / 10,
+            messageDate: best.date.toISOString(),
+            toText: `notBefore=${new Date(notBeforeMs).toISOString()}`
+        };
+        best = null;
+        lastReject = 'before_login';
     }
 
     if (!best && notBeforeMs && lastReject === 'before_login') {
@@ -504,7 +515,7 @@ function fetchOTP(config, targetEmail, notBeforeMs) {
         console.log('IMAP接続開始:', config.host, config.port, config.user, 'target:', targetEmail || 'none', 'notBefore:', notBeforeMs || 'none');
 
         const timeout = setTimeout(() => {
-            done({ status: 'pending', message: 'タイムアウト（28秒）', phase: 'timeout' });
+            done({ status: 'pending', message: 'タイムアウト（45秒）', phase: 'timeout' });
         }, REQUEST_TIMEOUT_MS);
 
         imap.once('error', (err) => {
@@ -571,7 +582,8 @@ function fetchOTP(config, targetEmail, notBeforeMs) {
                         lastReject: rejectHint,
                         nearMiss: success && success.nearMiss ? success.nearMiss : undefined,
                         pokemonCount: gathered.pokemonCount,
-                        notBefore: notBeforeMs || undefined
+                        notBefore: notBeforeMs || undefined,
+                        notBeforeIso: notBeforeMs ? new Date(notBeforeMs).toISOString() : undefined
                     });
                 } catch (searchErr) {
                     return done({ status: 'error', message: searchErr.message, inboxTotal: boxInfo.total });
