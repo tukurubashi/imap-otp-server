@@ -272,8 +272,14 @@ function sinceHoursAgo(hours) {
 
 function sinceFromEpochMs(ms) {
     const d = new Date(ms);
-    d.setSeconds(d.getSeconds() - 120);
+    d.setSeconds(d.getSeconds() - 15);
     return d;
+}
+
+// ログインクリックより前のOTPは採用しない（時計ずれ2秒だけ許容）
+function isAfterLoginRequest(date, notBeforeMs) {
+    if (!notBeforeMs) return true;
+    return date.getTime() >= notBeforeMs - 2000;
 }
 
 function capLatestUids(uids, limit = MAX_UIDS_TO_SCAN) {
@@ -301,11 +307,14 @@ async function gatherOtpCandidateUids(imap, notBeforeMs) {
         console.log('検索スキップ:', primary.key, e.message);
     }
 
-    // 0件だけ未読+件名（届き待ち）
+    // 0件だけ未読+件名+SINCE（届き待ち・未読の山はSINCEで切る）
     if (uids.length === 0) {
+        const waitCriteria = notBeforeMs
+            ? ['UNSEEN', ['SUBJECT', OTP_SUBJECT_KEY], ['SINCE', sinceBase]]
+            : ['UNSEEN', ['SUBJECT', OTP_SUBJECT_KEY]];
         const wait = {
-            key: 'unseen_subject_passcode',
-            criteria: ['UNSEEN', ['SUBJECT', OTP_SUBJECT_KEY]]
+            key: notBeforeMs ? 'unseen_subject_since' : 'unseen_subject_passcode',
+            criteria: waitCriteria
         };
         tried.push(wait.key);
         try {
@@ -400,6 +409,10 @@ async function tryOtpFromUids(imap, uids, targetEmail, notBeforeMs) {
             lastReject = 'no_date';
             continue;
         }
+        if (!isAfterLoginRequest(date, notBeforeMs)) {
+            lastReject = 'before_login';
+            continue;
+        }
 
         const ageMinutes = (Date.now() - date.getTime()) / 1000 / 60;
         if (!isWithinOtpAge(date)) {
@@ -441,6 +454,16 @@ async function tryOtpFromUids(imap, uids, targetEmail, notBeforeMs) {
         if (!best || date.getTime() > best.date.getTime()) {
             best = candidate;
         }
+    }
+
+    if (!best && notBeforeMs && lastReject === 'before_login') {
+        return {
+            _reject: 'before_login',
+            checkedMessages: checked,
+            targetEmail: target,
+            nearMiss,
+            hint: 'ログイン後のOTP未到着、または候補がすべてログイン前'
+        };
     }
 
     if (best) {
