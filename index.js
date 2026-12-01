@@ -140,9 +140,9 @@ app.all('/api/regurl', async (req, res) => {
 });
 
 const OTP_SUBJECT_KEY = 'パスコード';
-// OTP送信〜取得の許容窓（既読の古いOTPを拾わない）
-const MAX_AGE_MINUTES = 3;
-const MAX_AGE_GRACE_SECONDS = 45;
+// OTP送信〜取得の許容窓（メール記載の5分に合わせる）
+const MAX_AGE_MINUTES = 5;
+const MAX_AGE_GRACE_SECONDS = 30;
 const MAX_UIDS_TO_SCAN = 5;
 const REQUEST_TIMEOUT_MS = 28000;
 const IMAP_SEARCH_TIMEOUT_MS = 12000;
@@ -278,7 +278,7 @@ function sinceFromEpochMs(ms) {
 
 function isAfterLoginRequest(date, notBeforeMs) {
     if (!notBeforeMs) return true;
-    return date.getTime() >= notBeforeMs - 8000;
+    return date.getTime() >= notBeforeMs - 60000;
 }
 
 function capLatestUids(uids, limit = MAX_UIDS_TO_SCAN) {
@@ -288,16 +288,59 @@ function capLatestUids(uids, limit = MAX_UIDS_TO_SCAN) {
 }
 
 async function gatherOtpCandidateUids(imap, notBeforeMs) {
-    const source = 'unseen_subject_passcode';
-    const tried = [source];
+    const tried = [];
     let uids = [];
+    let source = 'none';
+    const sinceBase = notBeforeMs ? sinceFromEpochMs(notBeforeMs) : sinceHoursAgo(1);
 
+    // 1回目: 未読 + 件名「パスコード」（ログイン用パスコードのお知らせ）
+    const primary = {
+        key: 'unseen_subject_passcode',
+        criteria: ['UNSEEN', ['SUBJECT', OTP_SUBJECT_KEY]]
+    };
+    tried.push(primary.key);
     try {
-        uids = await imapSearch(imap, ['UNSEEN', ['SUBJECT', OTP_SUBJECT_KEY]]);
+        uids = await imapSearch(imap, primary.criteria);
+        if (uids.length > 0) source = primary.key;
     } catch (e) {
-        tried.push('unseen_subject_fail');
-        console.log('検索スキップ:', source, e.message);
+        console.log('検索スキップ:', primary.key, e.message);
     }
+
+    // 2回目（1回目が0件のときだけ）: 既読含む・ログイン直後・ポケセンFROM+件名
+    if (uids.length === 0) {
+        const fallback = {
+            key: 'since_pokemon_subject',
+            criteria: [
+                ['FROM', 'info@pokemoncenter-online.com'],
+                ['SUBJECT', OTP_SUBJECT_KEY],
+                ['SINCE', sinceBase]
+            ]
+        };
+        tried.push(fallback.key);
+        try {
+            uids = await imapSearch(imap, fallback.criteria);
+            if (uids.length > 0) source = fallback.key;
+        } catch (e) {
+            console.log('検索スキップ:', fallback.key, e.message);
+            const fallback2 = {
+                key: 'since_pokemon_domain',
+                criteria: [
+                    ['FROM', 'pokemoncenter-online.com'],
+                    ['SUBJECT', OTP_SUBJECT_KEY],
+                    ['SINCE', sinceBase]
+                ]
+            };
+            tried.push(fallback2.key);
+            try {
+                uids = await imapSearch(imap, fallback2.criteria);
+                if (uids.length > 0) source = fallback2.key;
+            } catch (e2) {
+                console.log('検索スキップ:', fallback2.key, e2.message);
+            }
+        }
+    }
+
+    if (source === 'none') source = tried[tried.length - 1] || 'no_match';
 
     return {
         uids: capLatestUids(uids, MAX_UIDS_TO_SCAN),
