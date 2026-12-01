@@ -142,11 +142,13 @@ app.all('/api/regurl', async (req, res) => {
 const OTP_SUBJECT_KEY = 'パスコード';
 // 受信からこの秒数以内だけ採用
 const OTP_MAX_AGE_SECONDS = 180;
-const MAX_UIDS_TO_SCAN = 25;
+const MAX_UIDS_TO_SCAN = 15;
+const MAX_ENVELOPE_POOL = 50;
+const MAX_TIGHT_SEARCH_HITS = 40;
 const REQUEST_TIMEOUT_MS = 22000;
 const IMAP_SEARCH_TIMEOUT_MS = 8000;
 const FETCH_BODY_TIMEOUT_MS = 2000;
-const FETCH_ENVELOPE_TIMEOUT_MS = 5000;
+const FETCH_ENVELOPE_TIMEOUT_MS = 7000;
 // notBefore よりこれだけ前のメールは古いOTPとみなす（端末JSと同程度の猶予）
 const NOT_BEFORE_GRACE_MS = 120000;
 const POKEMON_OTP_FROM = 'pokemoncenter-online.com';
@@ -304,7 +306,7 @@ function capLatestUids(uids, limit = MAX_UIDS_TO_SCAN) {
     return sorted.slice(-limit);
 }
 
-function otpSearchPlans(notBeforeMs) {
+function otpTightSearchPlans(notBeforeMs) {
     const since = notBeforeMs ? sinceFromEpochMs(notBeforeMs) : sinceHoursAgo(3);
     return [
         {
@@ -322,30 +324,47 @@ function otpSearchPlans(notBeforeMs) {
         {
             name: 'from_since',
             criteria: [['FROM', POKEMON_OTP_FROM], ['SINCE', since]]
-        },
-        {
-            name: 'from_pokemoncenter_online',
-            criteria: [['FROM', POKEMON_OTP_FROM]]
         }
     ];
+}
+
+function mergeLatestUids(a, b, limit = MAX_ENVELOPE_POOL) {
+    const set = new Set([...(a || []), ...(b || [])]);
+    return capLatestUids([...set], limit);
 }
 
 async function gatherOtpCandidateUids(imap, notBeforeMs) {
     await imapMailboxRefresh(imap);
 
     const tried = ['inbox_refresh'];
-    let uids = [];
-    let source = 'none';
+    let allFrom = [];
+    let source = 'from_pokemoncenter_latest';
 
-    for (const plan of otpSearchPlans(notBeforeMs)) {
+    try {
+        allFrom = await imapSearch(imap, [['FROM', POKEMON_OTP_FROM]]);
+        tried.push('from_pokemoncenter_online');
+    } catch (e) {
+        tried.push('from_pokemoncenter_fail');
+        console.log('検索スキップ: from_pokemoncenter_online', e.message);
+    }
+
+    // 常に FROM 全体の「UIDが新しい方」から見る（未読山に埋もれない）
+    let uids = capLatestUids(allFrom, MAX_ENVELOPE_POOL);
+
+    for (const plan of otpTightSearchPlans(notBeforeMs)) {
         try {
             const found = await imapSearch(imap, plan.criteria);
-            tried.push(plan.name);
-            if (found && found.length > 0) {
-                uids = found;
-                source = plan.name;
-                break;
+            if (!found || found.length === 0) {
+                tried.push(`${plan.name}_empty`);
+                continue;
             }
+            if (found.length > MAX_TIGHT_SEARCH_HITS) {
+                tried.push(`${plan.name}_huge_${found.length}`);
+                continue;
+            }
+            tried.push(plan.name);
+            uids = mergeLatestUids(uids, found, MAX_ENVELOPE_POOL);
+            source = `${plan.name}+latest_from`;
         } catch (e) {
             tried.push(`${plan.name}_fail`);
             console.log('検索スキップ:', plan.name, e.message);
@@ -353,10 +372,10 @@ async function gatherOtpCandidateUids(imap, notBeforeMs) {
     }
 
     return {
-        uids: capLatestUids(uids, MAX_UIDS_TO_SCAN),
+        uids,
         source,
         tried,
-        pokemonCount: uids.length,
+        pokemonCount: allFrom.length,
         notBefore: notBeforeMs || undefined
     };
 }
@@ -368,15 +387,20 @@ function parseHeaderDate(headerBlock) {
     return Number.isNaN(d.getTime()) ? null : d;
 }
 
-function headerLooksLikeOtpTarget(headerBlock, targetEmail) {
+function envelopeMetaPasses(meta, targetEmail, notBeforeMs) {
     const target = normalizeEmail(targetEmail);
     if (!target) return false;
-    const raw = String(headerBlock || '');
-    if (!raw.toLowerCase().includes(target)) return false;
-    const subjectM = raw.match(/^Subject:\s*(.+)$/im);
-    const subject = subjectM ? subjectM[1] : '';
-    if (subject.includes(OTP_SUBJECT_KEY) || subject.includes('ログイン')) return true;
-    return /pokemoncenter|pokemon|pb-noreply/i.test(raw);
+    const header = String(meta.header || '');
+    const rawLower = header.toLowerCase();
+    if (!rawLower.includes(target)) return false;
+
+    const date = parseHeaderDate(header) || meta.internalDate;
+    if (!date || Number.isNaN(date.getTime())) return false;
+    if (!isWithinOtpAge(date)) return false;
+    if (notBeforeMs && date.getTime() < notBeforeMs - NOT_BEFORE_GRACE_MS) return false;
+
+    if (/パスコード|ログイン|pokemoncenter|pokemon|pb-noreply/i.test(header)) return true;
+    return rawLower.includes('from:') && rawLower.includes('pokemon');
 }
 
 function fetchEnvelopeHeadersBatch(imap, uids) {
@@ -401,8 +425,11 @@ function fetchEnvelopeHeadersBatch(imap, uids) {
         f.on('message', (msg) => {
             let uid;
             let headerData = '';
+            let internalDate = null;
             msg.on('attributes', (attrs) => {
-                uid = attrs && attrs.uid;
+                if (!attrs) return;
+                uid = attrs.uid;
+                if (attrs.date) internalDate = new Date(attrs.date);
             });
             msg.on('body', (stream) => {
                 stream.on('data', (chunk) => {
@@ -410,7 +437,7 @@ function fetchEnvelopeHeadersBatch(imap, uids) {
                 });
             });
             msg.once('end', () => {
-                if (uid) byUid.set(uid, headerData);
+                if (uid) byUid.set(uid, { header: headerData, internalDate });
             });
         });
         f.once('error', (err) => {
@@ -431,29 +458,23 @@ async function filterUidsByEnvelope(imap, uids, targetEmail, notBeforeMs) {
         headersMap = await fetchEnvelopeHeadersBatch(imap, sorted);
     } catch (e) {
         console.log('エンベロープスキップ:', e.message);
-        return { uids: sorted, envelopeFiltered: false };
+        return { uids: [], envelopeFiltered: false, envelopeError: e.message };
     }
 
     const passed = [];
     for (const uid of sorted) {
-        const header = headersMap.get(uid);
-        if (!header) {
+        const meta = headersMap.get(uid);
+        if (!meta) continue;
+        if (envelopeMetaPasses(meta, targetEmail, notBeforeMs)) {
             passed.push(uid);
-            continue;
         }
-        if (!headerLooksLikeOtpTarget(header, targetEmail)) continue;
-
-        const date = parseHeaderDate(header);
-        if (date) {
-            if (!isWithinOtpAge(date)) continue;
-            if (notBeforeMs && date.getTime() < notBeforeMs - NOT_BEFORE_GRACE_MS) continue;
-        }
-        passed.push(uid);
     }
 
     return {
-        uids: passed.length > 0 ? passed : sorted.slice(0, Math.min(8, sorted.length)),
-        envelopeFiltered: passed.length > 0
+        uids: capLatestUids(passed, MAX_UIDS_TO_SCAN),
+        envelopeFiltered: true,
+        envelopeScanned: sorted.length,
+        freshCount: passed.length
     };
 }
 
@@ -637,17 +658,21 @@ function fetchOTP(config, targetEmail, notBeforeMs) {
                     const source = gathered.source;
 
                     if (uids.length === 0) {
+                        const waitingForNew = gathered.pokemonCount > MAX_TIGHT_SEARCH_HITS
+                            ? `直近${envelope.envelopeScanned || 0}通には${OTP_MAX_AGE_SECONDS}秒以内のOTPなし（未読${gathered.pokemonCount}件は無視）`
+                            : (notBeforeMs ? 'ログイン後のOTPメール待ち' : '該当メールなし');
                         return done({
                             status: 'pending',
-                            message: notBeforeMs
-                                ? 'ログイン後のOTPメール待ち'
-                                : '該当メールなし（Zoho受信トレイにポケセンOTPが見えない可能性）',
+                            message: waitingForNew,
                             targetEmail: targetEmail || 'none',
                             source,
                             inboxTotal: boxInfo.total,
                             inboxUnseen: boxInfo.unseen,
                             searchTried: gathered.tried.join(','),
                             envelopeFiltered: envelope.envelopeFiltered,
+                            envelopeScanned: envelope.envelopeScanned,
+                            freshCount: envelope.freshCount,
+                            pokemonCount: gathered.pokemonCount,
                             notBefore: notBeforeMs || undefined
                         });
                     }
