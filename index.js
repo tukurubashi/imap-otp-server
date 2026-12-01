@@ -143,13 +143,10 @@ const OTP_SUBJECT_KEY = 'パスコード';
 // OTP送信〜取得の許容窓（既読の古いOTPを拾わない）
 const MAX_AGE_MINUTES = 3;
 const MAX_AGE_GRACE_SECONDS = 45;
-// 検索で拾うポケセン系UIDの上限（受信全体ではなく FROM 絞り込み後）
-const SEARCH_UID_CAP = 40;
-// 1リクエストあたりの本文取得上限（見つかったら即終了）
-const MAX_BODY_FETCHES = 12;
-const REQUEST_TIMEOUT_MS = 22000;
-const IMAP_SEARCH_TIMEOUT_MS = 6000;
-const FETCH_BODY_TIMEOUT_MS = 2500;
+const MAX_UIDS_TO_SCAN = 10;
+const REQUEST_TIMEOUT_MS = 28000;
+const IMAP_SEARCH_TIMEOUT_MS = 12000;
+const FETCH_BODY_TIMEOUT_MS = 3000;
 
 const POKEMON_FROM_HINTS = ['pokemoncenter', 'pokemon', 'ポケモン', 'pb-noreply'];
 
@@ -284,68 +281,62 @@ function isAfterLoginRequest(date, notBeforeMs) {
     return date.getTime() >= notBeforeMs - 8000;
 }
 
-function capLatestUids(uids, limit = SEARCH_UID_CAP) {
+function capLatestUids(uids, limit = MAX_UIDS_TO_SCAN) {
     const sorted = [...uids].sort((a, b) => a - b);
     if (sorted.length <= limit) return sorted;
     return sorted.slice(-limit);
 }
 
 async function gatherOtpCandidateUids(imap, notBeforeMs) {
-    const sinceBase = notBeforeMs ? sinceFromEpochMs(notBeforeMs) : sinceHoursAgo(1);
-    let uids = [];
     const tried = [];
-    let source = 'from_pokemon_since_login';
+    const merge = new Set();
+    let pokemonUids = [];
+    const sinceBase = notBeforeMs ? sinceFromEpochMs(notBeforeMs) : sinceHoursAgo(1);
 
-    const criteriaSets = [
-        {
-            key: 'from_pokemon_subject_since',
-            criteria: [
-                ['FROM', 'pokemoncenter-online.com'],
-                ['SUBJECT', 'パスコード'],
-                ['SINCE', sinceBase]
-            ]
-        },
-        {
-            key: 'from_pokemon_login_subject_since',
-            criteria: [
-                ['FROM', 'pokemoncenter-online.com'],
-                ['SUBJECT', 'ログイン'],
-                ['SINCE', sinceBase]
-            ]
-        },
-        {
-            key: 'from_pokemon_since_login',
-            criteria: [
-                ['FROM', 'pokemoncenter-online.com'],
-                ['SINCE', sinceBase]
-            ]
-        }
+    try {
+        pokemonUids = await imapSearch(imap, [
+            ['FROM', 'pokemoncenter-online.com'],
+            ['SINCE', sinceBase]
+        ]);
+        tried.push('from_pokemon_1h');
+        pokemonUids.forEach((uid) => merge.add(uid));
+    } catch (e) {
+        tried.push('from_pokemon_1h_fail');
+        console.log('検索スキップ: from_pokemon_1h', e.message);
+    }
+
+    const attempts = [
+        { criteria: [['SINCE', sinceBase]], source: notBeforeMs ? 'since_login' : 'since_1h_all' },
+        { criteria: ['UNSEEN', ['FROM', 'pokemoncenter-online.com']], source: 'unseen_pokemon' },
+        { criteria: ['UNSEEN'], source: 'unseen_all' },
+        { criteria: ['UNSEEN', ['FROM', 'pokemoncenter']], source: 'unseen_from_pokemoncenter' }
     ];
 
-    for (const set of criteriaSets) {
-        tried.push(set.key);
+    let primarySource = pokemonUids.length ? 'from_pokemon_1h' : 'none';
+    for (const attempt of attempts) {
+        tried.push(attempt.source);
         try {
-            const found = await imapSearch(imap, set.criteria);
+            const found = await imapSearch(imap, attempt.criteria);
             if (found.length > 0) {
-                uids = found;
-                source = set.key;
-                break;
+                found.forEach((uid) => merge.add(uid));
+                if (primarySource === 'none') primarySource = attempt.source;
             }
         } catch (e) {
-            console.log('検索スキップ:', set.key, e.message);
+            console.log('検索スキップ:', attempt.source, e.message);
         }
     }
 
-    if (uids.length === 0) {
-        source = 'from_pokemon_fail';
-        tried.push('from_pokemon_fail');
-    }
+    const prioritized = [
+        ...capLatestUids(pokemonUids, MAX_UIDS_TO_SCAN),
+        ...capLatestUids([...merge], MAX_UIDS_TO_SCAN)
+    ];
+    const uids = [...new Set(prioritized)];
 
     return {
-        uids: capLatestUids(uids, SEARCH_UID_CAP),
-        source,
+        uids: uids.slice(-MAX_UIDS_TO_SCAN),
+        source: primarySource === 'none' ? tried[tried.length - 1] : primarySource,
         tried,
-        pokemonCount: uids.length
+        pokemonCount: pokemonUids.length
     };
 }
 
@@ -398,13 +389,10 @@ async function tryOtpFromUids(imap, uids, targetEmail, notBeforeMs) {
     const sorted = [...uids].sort((a, b) => a - b);
     let checked = 0;
     let lastReject = 'no_match';
+    let best = null;
     let nearMiss = null;
 
     for (let i = sorted.length - 1; i >= 0; i--) {
-        if (checked >= MAX_BODY_FETCHES) {
-            lastReject = `scan_limit_${MAX_BODY_FETCHES}`;
-            break;
-        }
         const uid = sorted[i];
         let parsed;
         try {
@@ -459,14 +447,28 @@ async function tryOtpFromUids(imap, uids, targetEmail, notBeforeMs) {
             continue;
         }
 
-        imap.addFlags([uid], ['\\Seen'], () => {});
+        const candidate = {
+            code,
+            date,
+            ageMinutes,
+            subject,
+            uid,
+            matchedTo: [...collectAddresses(parsed)].filter((a) => a === target)
+        };
+        if (!best || date.getTime() > best.date.getTime()) {
+            best = candidate;
+        }
+    }
+
+    if (best) {
+        imap.addFlags([best.uid], ['\\Seen'], () => {});
         return {
             status: 'success',
-            code,
-            ageMinutes: Math.round(ageMinutes * 10) / 10,
-            messageDate: date.toISOString(),
-            subject,
-            matchedUid: uid,
+            code: best.code,
+            ageMinutes: Math.round(best.ageMinutes * 10) / 10,
+            messageDate: best.date.toISOString(),
+            subject: best.subject,
+            matchedUid: best.uid,
             checkedMessages: checked,
             targetEmail: target
         };
@@ -488,14 +490,13 @@ function fetchOTP(config, targetEmail, notBeforeMs) {
             resolved = true;
             clearTimeout(timeout);
             try { imap.end(); } catch (e) { /* ignore */ }
-            setTimeout(() => resolve(result), 400);
-            return;
+            resolve(result);
         };
 
         console.log('IMAP接続開始:', config.host, config.port, config.user, 'target:', targetEmail || 'none', 'notBefore:', notBeforeMs || 'none');
 
         const timeout = setTimeout(() => {
-            done({ status: 'pending', message: 'タイムアウト（22秒）', phase: 'timeout' });
+            done({ status: 'pending', message: 'タイムアウト（28秒）', phase: 'timeout' });
         }, REQUEST_TIMEOUT_MS);
 
         imap.once('error', (err) => {
@@ -551,13 +552,11 @@ function fetchOTP(config, targetEmail, notBeforeMs) {
                     }
 
                     const rejectHint = success && success._reject ? success._reject : 'no_match';
-                    const bodyChecked = success && success.checkedMessages != null ? success.checkedMessages : 0;
                     return done({
                         status: 'pending',
-                        message: `ポケセン候補${uids.length}件のうち本文${bodyChecked}通確認・有効OTPなし (${rejectHint})`,
+                        message: `候補${uids.length}件スキャンしたが有効なパスコードなし (${rejectHint})`,
                         targetEmail: targetEmail || 'none',
                         candidateCount: uids.length,
-                        bodyChecked,
                         source,
                         inboxTotal: boxInfo.total,
                         inboxUnseen: boxInfo.unseen,
