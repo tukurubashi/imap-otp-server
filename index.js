@@ -140,8 +140,8 @@ app.all('/api/regurl', async (req, res) => {
 });
 
 const OTP_SUBJECT_KEY = 'パスコード';
-// 受信からこの秒数以内だけ採用（共有受信箱向けに短く）
-const OTP_MAX_AGE_SECONDS = 60;
+// 受信からこの秒数以内だけ採用
+const OTP_MAX_AGE_SECONDS = 180;
 const MAX_UIDS_TO_SCAN = 25;
 const REQUEST_TIMEOUT_MS = 22000;
 const IMAP_SEARCH_TIMEOUT_MS = 8000;
@@ -263,6 +263,25 @@ function imapSearch(imap, criteria) {
     });
 }
 
+// Zohoは検索前に再SELECTしないと新着がSEARCHに乗らないことがある
+function imapMailboxRefresh(imap) {
+    return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('INBOX更新タイムアウト')), 8000);
+        imap.closeBox(false, (closeErr) => {
+            if (closeErr) {
+                clearTimeout(timer);
+                reject(closeErr);
+                return;
+            }
+            imap.openBox('INBOX', false, (openErr, box) => {
+                clearTimeout(timer);
+                if (openErr) reject(openErr);
+                else resolve(box);
+            });
+        });
+    });
+}
+
 function sinceHoursAgo(hours) {
     const d = new Date();
     d.setHours(d.getHours() - hours);
@@ -282,8 +301,10 @@ function capLatestUids(uids, limit = MAX_UIDS_TO_SCAN) {
 }
 
 async function gatherOtpCandidateUids(imap, notBeforeMs) {
+    await imapMailboxRefresh(imap);
+
     const source = 'from_pokemoncenter_online';
-    const tried = [source];
+    const tried = [source, 'inbox_refresh'];
     let uids = [];
 
     try {
