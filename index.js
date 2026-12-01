@@ -91,6 +91,11 @@ app.all('/api/regurl', async (req, res) => {
 
 const OTP_SUBJECT_KEY = 'パスコード';
 const MAX_AGE_MINUTES = 15;
+const MAX_UIDS_TO_SCAN = 30;
+const REQUEST_TIMEOUT_MS = 28000;
+const IMAP_SEARCH_TIMEOUT_MS = 12000;
+
+const POKEMON_FROM_HINTS = ['pokemoncenter', 'pokemon', 'ポケモン', 'pb-noreply'];
 
 function collectAddresses(parsed) {
     const addrs = new Set();
@@ -124,23 +129,102 @@ function emailMatchesTarget(parsed, targetEmail) {
     for (const a of addrs) {
         if (a === t || a.includes(t)) return true;
     }
+    const body = normalizeBody(parsed).toLowerCase();
+    if (body.includes(t)) return true;
+    // キャッチオール1箱でポケセンOTPのみ扱う場合の救済
+    if (looksLikePokemonOtp(parsed)) return true;
     return false;
 }
 
 function extractOtpCode(body) {
-    const match = body.match(/【パスコード】\s*(\d{6})/) ||
-        body.match(/ログイン用パスコード[^\d]*(\d{6})/) ||
-        body.match(/(\d{6})/);
+    const text = String(body || '');
+    const match = text.match(/【パスコード】\s*(\d{6})/) ||
+        text.match(/ログイン用パスコード[^\d]*(\d{6})/) ||
+        text.match(/パスコード[^\d]{0,20}(\d{6})/) ||
+        text.match(/(\d{6})/);
     return match ? match[1] : null;
+}
+
+function normalizeBody(parsed) {
+    let body = parsed.text || '';
+    if (!body && parsed.html) {
+        body = String(parsed.html).replace(/<[^>]+>/g, ' ');
+    }
+    return body;
+}
+
+function fromText(parsed) {
+    if (!parsed.from) return '';
+    if (parsed.from.text) return parsed.from.text;
+    if (Array.isArray(parsed.from.value)) {
+        return parsed.from.value.map((v) => v.address || '').join(' ');
+    }
+    return '';
+}
+
+function looksLikePokemonOtp(parsed) {
+    const subject = parsed.subject || '';
+    const from = fromText(parsed).toLowerCase();
+    if (subject.includes(OTP_SUBJECT_KEY) || subject.includes('ログイン用')) return true;
+    return POKEMON_FROM_HINTS.some((h) => from.includes(h.toLowerCase()));
 }
 
 function imapSearch(imap, criteria) {
     return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('IMAP検索タイムアウト')), IMAP_SEARCH_TIMEOUT_MS);
         imap.search(criteria, (err, results) => {
+            clearTimeout(timer);
             if (err) reject(err);
             else resolve(results || []);
         });
     });
+}
+
+function sinceHoursAgo(hours) {
+    const d = new Date();
+    d.setHours(d.getHours() - hours);
+    return d;
+}
+
+function capLatestUids(uids, limit = MAX_UIDS_TO_SCAN) {
+    const sorted = [...uids].sort((a, b) => a - b);
+    if (sorted.length <= limit) return sorted;
+    return sorted.slice(-limit);
+}
+
+async function gatherOtpCandidateUids(imap) {
+    const tried = [];
+    const merge = new Set();
+
+    const attempts = [
+        { criteria: ['UNSEEN'], source: 'unseen_all' },
+        { criteria: ['UNSEEN', ['FROM', 'pokemoncenter']], source: 'unseen_from_pokemoncenter' },
+        { criteria: [['SINCE', sinceHoursAgo(6)]], source: 'since_6h_all' },
+        { criteria: [['SINCE', sinceDateDaysAgo(1)]], source: 'since_1d_all' },
+        { criteria: ['UNSEEN', ['SUBJECT', OTP_SUBJECT_KEY]], source: 'unseen_subject' },
+        { criteria: [['SUBJECT', OTP_SUBJECT_KEY], ['SINCE', sinceDateDaysAgo(1)]], source: 'since_1d_subject' }
+    ];
+
+    let primarySource = 'none';
+    for (const attempt of attempts) {
+        tried.push(attempt.source);
+        try {
+            const found = await imapSearch(imap, attempt.criteria);
+            if (found.length > 0) {
+                found.forEach((uid) => merge.add(uid));
+                if (!primarySource || primarySource === 'none') primarySource = attempt.source;
+            }
+            if (merge.size >= 5) break;
+        } catch (e) {
+            console.log('検索スキップ:', attempt.source, e.message);
+        }
+    }
+
+    return {
+        uids: capLatestUids([...merge]),
+        source: primarySource === 'none' ? tried[tried.length - 1] : primarySource,
+        tried
+    };
 }
 
 function fetchMessage(imap, uid) {
@@ -196,8 +280,7 @@ async function tryOtpFromUids(imap, uids, targetEmail) {
             continue;
         }
         checked++;
-        const subject = parsed.subject || '';
-        if (!subject.includes(OTP_SUBJECT_KEY)) continue;
+        if (!looksLikePokemonOtp(parsed)) continue;
 
         if (!emailMatchesTarget(parsed, targetEmail)) continue;
 
@@ -207,7 +290,7 @@ async function tryOtpFromUids(imap, uids, targetEmail) {
             continue;
         }
 
-        const body = parsed.text || parsed.html || '';
+        const body = normalizeBody(parsed);
         const code = extractOtpCode(body);
         if (!code) continue;
 
@@ -240,35 +323,38 @@ function fetchOTP(config, targetEmail) {
         console.log('IMAP接続開始:', config.host, config.port, config.user, 'target:', targetEmail || 'none');
 
         const timeout = setTimeout(() => {
-            done({ status: 'pending', message: 'タイムアウト（45秒）', phase: 'timeout' });
-        }, 45000);
+            done({ status: 'pending', message: 'タイムアウト（28秒）', phase: 'timeout' });
+        }, REQUEST_TIMEOUT_MS);
 
         imap.once('error', (err) => {
             done({ status: 'error', message: 'IMAP接続エラー: ' + err.message });
         });
 
         imap.once('ready', () => {
-            imap.openBox('INBOX', false, async (err) => {
+            imap.openBox('INBOX', false, async (err, box) => {
                 if (err) {
                     return done({ status: 'error', message: 'INBOX開けない: ' + err.message });
                 }
 
-                try {
-                    // ※TO検索はキャッチオール／エイリアスで外れやすいので使わない
-                    let uids = await imapSearch(imap, ['UNSEEN', ['SUBJECT', OTP_SUBJECT_KEY]]);
-                    let source = 'unseen_subject';
+                const boxInfo = {
+                    total: box && box.messages && box.messages.total,
+                    unseen: box && box.messages && box.messages.unseen
+                };
 
-                    if (uids.length === 0) {
-                        uids = await imapSearch(imap, [['SUBJECT', OTP_SUBJECT_KEY], ['SINCE', sinceDateDaysAgo(1)]]);
-                        source = 'since_1d_subject';
-                    }
+                try {
+                    const gathered = await gatherOtpCandidateUids(imap);
+                    const uids = gathered.uids;
+                    const source = gathered.source;
 
                     if (uids.length === 0) {
                         return done({
                             status: 'pending',
-                            message: '該当メールなし',
+                            message: '該当メールなし（Zoho受信トレイにポケセンOTPが見えない可能性）',
                             targetEmail: targetEmail || 'none',
-                            source
+                            source,
+                            inboxTotal: boxInfo.total,
+                            inboxUnseen: boxInfo.unseen,
+                            searchTried: gathered.tried.join(',')
                         });
                     }
 
@@ -276,20 +362,23 @@ function fetchOTP(config, targetEmail) {
                     if (success) {
                         success.source = source;
                         success.candidateCount = uids.length;
+                        success.inboxUnseen = boxInfo.unseen;
                         return done(success);
                     }
 
                     return done({
                         status: 'pending',
                         message: targetEmail
-                            ? `候補${uids.length}件あるが対象アドレス/有効期限内のパスコードなし`
-                            : `候補${uids.length}件あるが有効なパスコードなし`,
+                            ? `候補${uids.length}件スキャンしたが有効なパスコードなし`
+                            : `候補${uids.length}件スキャンしたが有効なパスコードなし`,
                         targetEmail: targetEmail || 'none',
                         candidateCount: uids.length,
-                        source
+                        source,
+                        inboxTotal: boxInfo.total,
+                        inboxUnseen: boxInfo.unseen
                     });
                 } catch (searchErr) {
-                    return done({ status: 'error', message: searchErr.message });
+                    return done({ status: 'error', message: searchErr.message, inboxTotal: boxInfo.total });
                 }
             });
         });
