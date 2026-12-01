@@ -276,12 +276,12 @@ function sinceFromEpochMs(ms) {
     return d;
 }
 
-// 前回ログインのOTP（数十秒以上前）を除外しつつ、数秒の時計ずれは許容
+const LOGIN_OTP_LOOKBACK_MS = 2 * 60 * 1000;
+
+// ログイン2分前までのOTPを許容。それより前は前回ログイン分として除外
 function isAfterLoginRequest(date, notBeforeMs) {
     if (!notBeforeMs) return true;
-    const mailMs = date.getTime();
-    if (mailMs < notBeforeMs - 90000) return false;
-    return mailMs >= notBeforeMs - 12000;
+    return date.getTime() >= notBeforeMs - LOGIN_OTP_LOOKBACK_MS;
 }
 
 function capLatestUids(uids, limit = MAX_UIDS_TO_SCAN) {
