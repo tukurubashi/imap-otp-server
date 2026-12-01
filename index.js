@@ -32,6 +32,12 @@ app.all('/api/otp', async (req, res) => {
             message: 'host, port, user, pass は必須です'
         });
     }
+    if (!targetEmail || !String(targetEmail).trim()) {
+        return res.json({
+            status: 'error',
+            message: 'targetEmail（ログイン中のアドレス）は必須です'
+        });
+    }
 
     const imapConfig = {
         user: user,
@@ -45,7 +51,7 @@ app.all('/api/otp', async (req, res) => {
     };
 
     try {
-        const result = await fetchOTP(imapConfig, targetEmail);
+        const result = await fetchOTP(imapConfig, String(targetEmail).trim());
         return res.json(result);
     } catch (err) {
         return res.json({
@@ -98,51 +104,57 @@ const IMAP_SEARCH_TIMEOUT_MS = 12000;
 
 const POKEMON_FROM_HINTS = ['pokemoncenter', 'pokemon', 'ポケモン', 'pb-noreply'];
 
+function normalizeEmail(addr) {
+    if (!addr) return '';
+    return String(addr).trim().toLowerCase().replace(/^<|>$/g, '');
+}
+
+function extractEmailsFromHeaderText(text) {
+    const out = new Set();
+    const raw = String(text || '');
+    const matches = raw.match(/[\w.+-]+@[\w.-]+/gi);
+    if (matches) matches.forEach((e) => out.add(normalizeEmail(e)));
+    return out;
+}
+
 function collectAddresses(parsed) {
     const addrs = new Set();
     const push = (list) => {
         if (!list) return;
         const items = Array.isArray(list) ? list : [list];
         for (const a of items) {
-            if (a && a.address) addrs.add(a.address.toLowerCase());
+            if (a && a.address) addrs.add(normalizeEmail(a.address));
         }
     };
     push(parsed.to);
     push(parsed.cc);
     push(parsed.bcc);
     if (parsed.headers) {
-        for (const key of ['delivered-to', 'x-original-to', 'envelope-to', 'x-envelope-to']) {
+        for (const key of [
+            'to', 'delivered-to', 'x-delivered-to',
+            'x-original-to', 'envelope-to', 'x-envelope-to',
+            'x-rcpt-to', 'resent-to'
+        ]) {
             const raw = parsed.headers.get(key);
             if (!raw) continue;
-            const text = String(raw).toLowerCase();
-            const found = text.match(/[\w.+-]+@[\w.-]+/g);
-            if (found) found.forEach((e) => addrs.add(e));
+            extractEmailsFromHeaderText(raw).forEach((e) => addrs.add(e));
         }
     }
     return addrs;
 }
 
 function emailMatchesTarget(parsed, targetEmail) {
-    if (!targetEmail) return true;
-    const t = targetEmail.trim().toLowerCase();
+    const t = normalizeEmail(targetEmail);
+    if (!t) return false;
     const addrs = collectAddresses(parsed);
-    if (addrs.has(t)) return true;
-    for (const a of addrs) {
-        if (a === t || a.includes(t)) return true;
-    }
-    const body = normalizeBody(parsed).toLowerCase();
-    if (body.includes(t)) return true;
-    // キャッチオール1箱でポケセンOTPのみ扱う場合の救済
-    if (looksLikePokemonOtp(parsed)) return true;
-    return false;
+    return addrs.has(t);
 }
 
 function extractOtpCode(body) {
     const text = String(body || '');
     const match = text.match(/【パスコード】\s*(\d{6})/) ||
         text.match(/ログイン用パスコード[^\d]*(\d{6})/) ||
-        text.match(/パスコード[^\d]{0,20}(\d{6})/) ||
-        text.match(/(\d{6})/);
+        text.match(/パスコード[^\d]{0,20}(\d{6})/);
     return match ? match[1] : null;
 }
 
@@ -267,9 +279,16 @@ function sinceDateDaysAgo(days) {
 }
 
 async function tryOtpFromUids(imap, uids, targetEmail) {
+    const target = normalizeEmail(targetEmail);
+    if (!target) {
+        return { _reject: 'target_email_required' };
+    }
+
     const sorted = [...uids].sort((a, b) => a - b);
     let checked = 0;
-    let lastReject = null;
+    let lastReject = 'no_match';
+    let best = null;
+
     for (let i = sorted.length - 1; i >= 0; i--) {
         const uid = sorted[i];
         let parsed;
@@ -291,7 +310,11 @@ async function tryOtpFromUids(imap, uids, targetEmail) {
             continue;
         }
 
-        const date = parsed.date || new Date();
+        const date = parsed.date ? new Date(parsed.date) : null;
+        if (!date || Number.isNaN(date.getTime())) {
+            lastReject = 'no_date';
+            continue;
+        }
         const ageMinutes = (Date.now() - date.getTime()) / 1000 / 60;
         if (ageMinutes > MAX_AGE_MINUTES || ageMinutes < 0) {
             lastReject = `too_old_${Math.round(ageMinutes * 10) / 10}m_limit${MAX_AGE_MINUTES}m`;
@@ -305,18 +328,33 @@ async function tryOtpFromUids(imap, uids, targetEmail) {
             continue;
         }
 
-        imap.addFlags([uid], ['\\Seen'], () => {});
+        const candidate = {
+            code,
+            date,
+            ageMinutes,
+            subject,
+            uid,
+            matchedTo: [...collectAddresses(parsed)].filter((a) => a === target)
+        };
+        if (!best || date.getTime() > best.date.getTime()) {
+            best = candidate;
+        }
+    }
+
+    if (best) {
+        imap.addFlags([best.uid], ['\\Seen'], () => {});
         return {
             status: 'success',
-            code,
-            ageMinutes: Math.round(ageMinutes),
-            messageDate: date.toISOString(),
-            subject,
-            matchedUid: uid,
-            checkedMessages: checked
+            code: best.code,
+            ageMinutes: Math.round(best.ageMinutes * 10) / 10,
+            messageDate: best.date.toISOString(),
+            subject: best.subject,
+            matchedUid: best.uid,
+            checkedMessages: checked,
+            targetEmail: target
         };
     }
-    return lastReject ? { _reject: lastReject } : null;
+    return { _reject: lastReject, checkedMessages: checked, targetEmail: target };
 }
 
 function fetchOTP(config, targetEmail) {
