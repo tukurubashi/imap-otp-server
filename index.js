@@ -65,7 +65,7 @@ app.all('/api/otp', async (req, res) => {
     const params = req.method === 'POST' ? req.body : req.query;
     const { host, port, user, pass, security, targetEmail, notBefore, mailbox } = params;
     const notBeforeMs = notBefore ? parseInt(notBefore, 10) : 0;
-    const otpMailbox = normalizeMailbox(mailbox);
+    const otpMailbox = normalizeMailbox(mailbox || PREFERRED_OTP_MAILBOX);
 
     if (!host || !port || !user || !pass) {
         return res.json({
@@ -154,6 +154,7 @@ const FETCH_ENVELOPE_TIMEOUT_MS = 7000;
 const NOT_BEFORE_GRACE_MS = 120000;
 const POKEMON_OTP_FROM = 'pokemoncenter-online.com';
 const DEFAULT_OTP_MAILBOX = 'INBOX';
+const PREFERRED_OTP_MAILBOX = 'PokeOTP';
 
 function normalizeMailbox(mailbox) {
     const m = String(mailbox || DEFAULT_OTP_MAILBOX).trim();
@@ -374,38 +375,49 @@ function mergeLatestUids(a, b, limit = MAX_ENVELOPE_POOL) {
 async function gatherOtpCandidateUids(imap, notBeforeMs, mailbox) {
     await imapMailboxRefresh(imap, mailbox);
 
-    const tried = ['inbox_refresh'];
+    const boxName = normalizeMailbox(mailbox);
+    const dedicatedOtpMailbox = boxName !== DEFAULT_OTP_MAILBOX;
+    const envelopePool = dedicatedOtpMailbox ? 12 : MAX_ENVELOPE_POOL;
+
+    const tried = ['inbox_refresh', dedicatedOtpMailbox ? `mbox:${boxName}` : 'mbox:INBOX'];
     let allFrom = [];
-    let source = 'from_pokemoncenter_latest';
+    let source = dedicatedOtpMailbox ? 'dedicated_mailbox_latest' : 'from_pokemoncenter_latest';
 
     try {
-        allFrom = await imapSearch(imap, [['FROM', POKEMON_OTP_FROM]]);
-        tried.push('from_pokemoncenter_online');
+        if (dedicatedOtpMailbox) {
+            // フィルタ済みフォルダなら全件→UID新しい方だけ（INBOXの未読山を見に行かない）
+            allFrom = await imapSearch(imap, ['ALL']);
+            tried.push('all_in_mailbox');
+        } else {
+            allFrom = await imapSearch(imap, [['FROM', POKEMON_OTP_FROM]]);
+            tried.push('from_pokemoncenter_online');
+        }
     } catch (e) {
-        tried.push('from_pokemoncenter_fail');
-        console.log('検索スキップ: from_pokemoncenter_online', e.message);
+        tried.push(dedicatedOtpMailbox ? 'all_in_mailbox_fail' : 'from_pokemoncenter_fail');
+        console.log('検索スキップ:', boxName, e.message);
     }
 
-    // 常に FROM 全体の「UIDが新しい方」から見る（未読山に埋もれない）
-    let uids = capLatestUids(allFrom, MAX_ENVELOPE_POOL);
+    let uids = capLatestUids(allFrom, envelopePool);
 
-    for (const plan of otpTightSearchPlans(notBeforeMs)) {
-        try {
-            const found = await imapSearch(imap, plan.criteria);
-            if (!found || found.length === 0) {
-                tried.push(`${plan.name}_empty`);
-                continue;
+    if (!dedicatedOtpMailbox) {
+        for (const plan of otpTightSearchPlans(notBeforeMs)) {
+            try {
+                const found = await imapSearch(imap, plan.criteria);
+                if (!found || found.length === 0) {
+                    tried.push(`${plan.name}_empty`);
+                    continue;
+                }
+                if (found.length > MAX_TIGHT_SEARCH_HITS) {
+                    tried.push(`${plan.name}_huge_${found.length}`);
+                    continue;
+                }
+                tried.push(plan.name);
+                uids = mergeLatestUids(uids, found, envelopePool);
+                source = `${plan.name}+latest_from`;
+            } catch (e) {
+                tried.push(`${plan.name}_fail`);
+                console.log('検索スキップ:', plan.name, e.message);
             }
-            if (found.length > MAX_TIGHT_SEARCH_HITS) {
-                tried.push(`${plan.name}_huge_${found.length}`);
-                continue;
-            }
-            tried.push(plan.name);
-            uids = mergeLatestUids(uids, found, MAX_ENVELOPE_POOL);
-            source = `${plan.name}+latest_from`;
-        } catch (e) {
-            tried.push(`${plan.name}_fail`);
-            console.log('検索スキップ:', plan.name, e.message);
         }
     }
 
@@ -414,6 +426,7 @@ async function gatherOtpCandidateUids(imap, notBeforeMs, mailbox) {
         source,
         tried,
         pokemonCount: allFrom.length,
+        dedicatedMailbox: dedicatedOtpMailbox || undefined,
         notBefore: notBeforeMs || undefined
     };
 }
