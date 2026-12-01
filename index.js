@@ -146,6 +146,10 @@ const MAX_UIDS_TO_SCAN = 25;
 const REQUEST_TIMEOUT_MS = 22000;
 const IMAP_SEARCH_TIMEOUT_MS = 8000;
 const FETCH_BODY_TIMEOUT_MS = 2000;
+const FETCH_ENVELOPE_TIMEOUT_MS = 5000;
+// notBefore よりこれだけ前のメールは古いOTPとみなす（端末JSと同程度の猶予）
+const NOT_BEFORE_GRACE_MS = 120000;
+const POKEMON_OTP_FROM = 'pokemoncenter-online.com';
 
 const POKEMON_FROM_HINTS = ['pokemoncenter', 'pokemon', 'ポケモン', 'pb-noreply'];
 
@@ -300,18 +304,52 @@ function capLatestUids(uids, limit = MAX_UIDS_TO_SCAN) {
     return sorted.slice(-limit);
 }
 
+function otpSearchPlans(notBeforeMs) {
+    const since = notBeforeMs ? sinceFromEpochMs(notBeforeMs) : sinceHoursAgo(3);
+    return [
+        {
+            name: 'unseen_from_subject_passcode',
+            criteria: ['UNSEEN', ['FROM', POKEMON_OTP_FROM], ['SUBJECT', OTP_SUBJECT_KEY]]
+        },
+        {
+            name: 'unseen_from_subject_login',
+            criteria: ['UNSEEN', ['FROM', POKEMON_OTP_FROM], ['SUBJECT', 'ログイン']]
+        },
+        {
+            name: 'unseen_from',
+            criteria: ['UNSEEN', ['FROM', POKEMON_OTP_FROM]]
+        },
+        {
+            name: 'from_since',
+            criteria: [['FROM', POKEMON_OTP_FROM], ['SINCE', since]]
+        },
+        {
+            name: 'from_pokemoncenter_online',
+            criteria: [['FROM', POKEMON_OTP_FROM]]
+        }
+    ];
+}
+
 async function gatherOtpCandidateUids(imap, notBeforeMs) {
     await imapMailboxRefresh(imap);
 
-    const source = 'from_pokemoncenter_online';
-    const tried = [source, 'inbox_refresh'];
+    const tried = ['inbox_refresh'];
     let uids = [];
+    let source = 'none';
 
-    try {
-        uids = await imapSearch(imap, [['FROM', 'pokemoncenter-online.com']]);
-    } catch (e) {
-        tried.push('from_pokemon_fail');
-        console.log('検索スキップ:', source, e.message);
+    for (const plan of otpSearchPlans(notBeforeMs)) {
+        try {
+            const found = await imapSearch(imap, plan.criteria);
+            tried.push(plan.name);
+            if (found && found.length > 0) {
+                uids = found;
+                source = plan.name;
+                break;
+            }
+        } catch (e) {
+            tried.push(`${plan.name}_fail`);
+            console.log('検索スキップ:', plan.name, e.message);
+        }
     }
 
     return {
@@ -320,6 +358,102 @@ async function gatherOtpCandidateUids(imap, notBeforeMs) {
         tried,
         pokemonCount: uids.length,
         notBefore: notBeforeMs || undefined
+    };
+}
+
+function parseHeaderDate(headerBlock) {
+    const m = String(headerBlock || '').match(/^Date:\s*(.+)$/im);
+    if (!m) return null;
+    const d = new Date(m[1].trim());
+    return Number.isNaN(d.getTime()) ? null : d;
+}
+
+function headerLooksLikeOtpTarget(headerBlock, targetEmail) {
+    const target = normalizeEmail(targetEmail);
+    if (!target) return false;
+    const raw = String(headerBlock || '');
+    if (!raw.toLowerCase().includes(target)) return false;
+    const subjectM = raw.match(/^Subject:\s*(.+)$/im);
+    const subject = subjectM ? subjectM[1] : '';
+    if (subject.includes(OTP_SUBJECT_KEY) || subject.includes('ログイン')) return true;
+    return /pokemoncenter|pokemon|pb-noreply/i.test(raw);
+}
+
+function fetchEnvelopeHeadersBatch(imap, uids) {
+    return new Promise((resolve, reject) => {
+        const byUid = new Map();
+        if (!uids.length) return resolve(byUid);
+
+        let settled = false;
+        const finish = (err, map) => {
+            if (settled) return;
+            settled = true;
+            if (err) reject(err);
+            else resolve(map || byUid);
+        };
+
+        const timer = setTimeout(() => finish(new Error('エンベロープ取得タイムアウト')), FETCH_ENVELOPE_TIMEOUT_MS);
+        const f = imap.fetch(uids, {
+            bodies: 'HEADER.FIELDS (FROM TO SUBJECT DATE DELIVERED-TO X-DELIVERED-TO)',
+            markSeen: false
+        });
+
+        f.on('message', (msg) => {
+            let uid;
+            let headerData = '';
+            msg.on('attributes', (attrs) => {
+                uid = attrs && attrs.uid;
+            });
+            msg.on('body', (stream) => {
+                stream.on('data', (chunk) => {
+                    headerData += chunk.toString('utf8');
+                });
+            });
+            msg.once('end', () => {
+                if (uid) byUid.set(uid, headerData);
+            });
+        });
+        f.once('error', (err) => {
+            clearTimeout(timer);
+            finish(err);
+        });
+        f.once('end', () => {
+            clearTimeout(timer);
+            finish(null, byUid);
+        });
+    });
+}
+
+async function filterUidsByEnvelope(imap, uids, targetEmail, notBeforeMs) {
+    const sorted = [...uids].sort((a, b) => b - a);
+    let headersMap;
+    try {
+        headersMap = await fetchEnvelopeHeadersBatch(imap, sorted);
+    } catch (e) {
+        console.log('エンベロープスキップ:', e.message);
+        return { uids: sorted, envelopeFiltered: false };
+    }
+
+    const passed = [];
+    for (const uid of sorted) {
+        const header = headersMap.get(uid);
+        if (!header) {
+            passed.push(uid);
+            continue;
+        }
+        if (!headerLooksLikeOtpTarget(header, targetEmail)) continue;
+
+        const date = parseHeaderDate(header);
+        if (date) {
+            if (!isWithinOtpAge(date)) continue;
+            if (notBeforeMs && date.getTime() < notBeforeMs - NOT_BEFORE_GRACE_MS) continue;
+        }
+        passed.push(uid);
+    }
+
+    return {
+        uids: passed.length > 0 ? passed : sorted.slice(0, Math.min(8, sorted.length)),
+        envelopeFiltered: passed.length > 0
     };
 }
 
@@ -396,6 +530,11 @@ async function tryOtpFromUids(imap, uids, targetEmail, notBeforeMs) {
         const ageSec = (Date.now() - date.getTime()) / 1000;
         if (!isWithinOtpAge(date)) {
             lastReject = `too_old_${Math.round(ageSec)}s_limit${OTP_MAX_AGE_SECONDS}s`;
+            continue;
+        }
+
+        if (notBeforeMs && date.getTime() < notBeforeMs - NOT_BEFORE_GRACE_MS) {
+            lastReject = 'before_login';
             continue;
         }
 
@@ -493,7 +632,8 @@ function fetchOTP(config, targetEmail, notBeforeMs) {
 
                 try {
                     const gathered = await gatherOtpCandidateUids(imap, notBeforeMs);
-                    const uids = gathered.uids;
+                    const envelope = await filterUidsByEnvelope(imap, gathered.uids, targetEmail, notBeforeMs);
+                    const uids = envelope.uids;
                     const source = gathered.source;
 
                     if (uids.length === 0) {
@@ -507,6 +647,7 @@ function fetchOTP(config, targetEmail, notBeforeMs) {
                             inboxTotal: boxInfo.total,
                             inboxUnseen: boxInfo.unseen,
                             searchTried: gathered.tried.join(','),
+                            envelopeFiltered: envelope.envelopeFiltered,
                             notBefore: notBeforeMs || undefined
                         });
                     }
@@ -516,6 +657,8 @@ function fetchOTP(config, targetEmail, notBeforeMs) {
                         success.source = source;
                         success.candidateCount = uids.length;
                         success.inboxUnseen = boxInfo.unseen;
+                        success.envelopeFiltered = envelope.envelopeFiltered;
+                        success.searchTried = gathered.tried.join(',');
                         return done(success);
                     }
 
@@ -531,6 +674,8 @@ function fetchOTP(config, targetEmail, notBeforeMs) {
                         lastReject: rejectHint,
                         nearMiss: success && success.nearMiss ? success.nearMiss : undefined,
                         pokemonCount: gathered.pokemonCount,
+                        searchTried: gathered.tried.join(','),
+                        envelopeFiltered: envelope.envelopeFiltered,
                         notBefore: notBeforeMs || undefined,
                         notBeforeIso: notBeforeMs ? new Date(notBeforeMs).toISOString() : undefined
                     });
