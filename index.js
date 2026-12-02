@@ -145,7 +145,7 @@ const OTP_SUBJECT_KEY = 'パスコード';
 const OTP_MAX_AGE_SECONDS = 180;
 const MAX_UIDS_TO_SCAN = 6;
 const REQUEST_TIMEOUT_MS = 12000;
-const IMAP_SEARCH_TIMEOUT_MS = 8000;
+const IMAP_SEARCH_TIMEOUT_MS = 4000;
 const FETCH_BODY_TIMEOUT_MS = 3500;
 // notBefore よりこれだけ前のメールは古いOTPとみなす（端末JSと同程度の猶予）
 const NOT_BEFORE_GRACE_MS = 120000;
@@ -331,29 +331,24 @@ function capLatestUids(uids, limit = MAX_UIDS_TO_SCAN) {
     return sorted.slice(-limit);
 }
 
-async function gatherOtpCandidateUids(imap, notBeforeMs, mailbox) {
+const UID_LOOKBACK = 400;
+
+async function gatherOtpCandidateUids(imap, notBeforeMs, box) {
     const tried = ['mbox:INBOX'];
-    const since = sinceDateDaysAgo(1);
+    const uidNext = box && box.uidnext ? Number(box.uidnext) : 0;
+    const startUid = uidNext > UID_LOOKBACK ? uidNext - UID_LOOKBACK : 1;
     let found = [];
-    let source = 'inbox_since_1d_latest';
+    const source = 'inbox_uid_window';
 
     try {
-        found = await imapSearch(imap, [['FROM', POKEMON_OTP_FROM], ['SINCE', since]]);
-        tried.push('from_since_1d');
+        found = await imapSearch(imap, [
+            ['UID', startUid + ':*'],
+            ['FROM', POKEMON_OTP_FROM]
+        ]);
+        tried.push('uid_' + startUid + '_from');
     } catch (e) {
-        tried.push('from_since_fail');
-        console.log('検索スキップ: SINCE', e.message);
-    }
-
-    if (!found.length) {
-        source = 'inbox_from_latest_uid';
-        try {
-            found = await imapSearch(imap, [['FROM', POKEMON_OTP_FROM]]);
-            tried.push('from_pokemoncenter_online');
-        } catch (e) {
-            tried.push('from_pokemoncenter_fail');
-            console.log('検索スキップ: FROM', e.message);
-        }
+        tried.push('uid_window_fail');
+        console.log('UID範囲検索失敗:', e.message);
     }
 
     return {
@@ -361,6 +356,7 @@ async function gatherOtpCandidateUids(imap, notBeforeMs, mailbox) {
         source,
         tried,
         pokemonCount: found.length,
+        uidWindowStart: startUid,
         notBefore: notBeforeMs || undefined
     };
 }
@@ -715,7 +711,7 @@ function fetchOTP(config, targetEmail, notBeforeMs, preferredMailbox) {
                 };
 
                 try {
-                    const gathered = await gatherOtpCandidateUids(imap, notBeforeMs, activeMailbox);
+                    const gathered = await gatherOtpCandidateUids(imap, notBeforeMs, box);
                     const uids = capLatestUids(gathered.uids, MAX_UIDS_TO_SCAN);
                     const source = gathered.source;
 
