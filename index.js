@@ -8,7 +8,7 @@ app.use(express.json());
 // Zoho等は同時IMAP接続数に上限あり → 同一メールボックスの処理を直列化＋クールダウン
 const mailboxChains = new Map();
 const mailboxLastDone = new Map();
-const MAILBOX_COOLDOWN_MS = 6000;
+const MAILBOX_COOLDOWN_MS = 3000;
 
 function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
@@ -65,7 +65,7 @@ app.all('/api/otp', async (req, res) => {
     const params = req.method === 'POST' ? req.body : req.query;
     const { host, port, user, pass, security, targetEmail, notBefore, mailbox } = params;
     const notBeforeMs = notBefore ? parseInt(notBefore, 10) : 0;
-    const otpMailbox = normalizeMailbox(mailbox || PREFERRED_OTP_MAILBOX);
+    const otpMailbox = DEFAULT_OTP_MAILBOX;
 
     if (!host || !port || !user || !pass) {
         return res.json({
@@ -143,18 +143,15 @@ app.all('/api/regurl', async (req, res) => {
 const OTP_SUBJECT_KEY = 'パスコード';
 // 受信からこの秒数以内だけ採用
 const OTP_MAX_AGE_SECONDS = 180;
-const MAX_UIDS_TO_SCAN = 15;
-const MAX_ENVELOPE_POOL = 50;
-const MAX_TIGHT_SEARCH_HITS = 40;
+const MAX_UIDS_TO_SCAN = 12;
+const MAX_FROM_POOL = 20;
 const REQUEST_TIMEOUT_MS = 22000;
 const IMAP_SEARCH_TIMEOUT_MS = 8000;
-const FETCH_BODY_TIMEOUT_MS = 2000;
-const FETCH_ENVELOPE_TIMEOUT_MS = 7000;
+const FETCH_BODY_TIMEOUT_MS = 3500;
 // notBefore よりこれだけ前のメールは古いOTPとみなす（端末JSと同程度の猶予）
 const NOT_BEFORE_GRACE_MS = 120000;
 const POKEMON_OTP_FROM = 'pokemoncenter-online.com';
 const DEFAULT_OTP_MAILBOX = 'INBOX';
-const PREFERRED_OTP_MAILBOX = 'PokeOTP';
 
 function normalizeMailbox(mailbox) {
     const m = String(mailbox || DEFAULT_OTP_MAILBOX).trim();
@@ -288,23 +285,13 @@ function imapOpenBox(imap, mailbox, readOnly = false) {
     });
 }
 
-async function imapOpenOtpMailbox(imap, preferredMailbox) {
-    const preferred = normalizeMailbox(preferredMailbox);
-    const attempts = preferred === DEFAULT_OTP_MAILBOX ? [DEFAULT_OTP_MAILBOX] : [preferred, DEFAULT_OTP_MAILBOX];
-    let lastErr;
-    for (const name of attempts) {
-        try {
-            const opened = await imapOpenBox(imap, name, false);
-            return {
-                box: opened.box,
-                mailbox: opened.mailbox,
-                mailboxFallback: opened.mailbox !== preferred
-            };
-        } catch (e) {
-            lastErr = e;
-        }
-    }
-    throw lastErr || new Error('メールボックスを開けません');
+async function imapOpenOtpMailbox(imap) {
+    const opened = await imapOpenBox(imap, DEFAULT_OTP_MAILBOX, false);
+    return {
+        box: opened.box,
+        mailbox: opened.mailbox,
+        mailboxFallback: false
+    };
 }
 
 // Zohoは検索前に再SELECTしないと新着がSEARCHに乗らないことがある
@@ -345,88 +332,25 @@ function capLatestUids(uids, limit = MAX_UIDS_TO_SCAN) {
     return sorted.slice(-limit);
 }
 
-function otpTightSearchPlans(notBeforeMs) {
-    const since = notBeforeMs ? sinceFromEpochMs(notBeforeMs) : sinceHoursAgo(3);
-    return [
-        {
-            name: 'unseen_from_subject_passcode',
-            criteria: ['UNSEEN', ['FROM', POKEMON_OTP_FROM], ['SUBJECT', OTP_SUBJECT_KEY]]
-        },
-        {
-            name: 'unseen_from_subject_login',
-            criteria: ['UNSEEN', ['FROM', POKEMON_OTP_FROM], ['SUBJECT', 'ログイン']]
-        },
-        {
-            name: 'unseen_from',
-            criteria: ['UNSEEN', ['FROM', POKEMON_OTP_FROM]]
-        },
-        {
-            name: 'from_since',
-            criteria: [['FROM', POKEMON_OTP_FROM], ['SINCE', since]]
-        }
-    ];
-}
-
-function mergeLatestUids(a, b, limit = MAX_ENVELOPE_POOL) {
-    const set = new Set([...(a || []), ...(b || [])]);
-    return capLatestUids([...set], limit);
-}
-
 async function gatherOtpCandidateUids(imap, notBeforeMs, mailbox) {
     await imapMailboxRefresh(imap, mailbox);
 
-    const boxName = normalizeMailbox(mailbox);
-    const dedicatedOtpMailbox = boxName !== DEFAULT_OTP_MAILBOX;
-    const envelopePool = dedicatedOtpMailbox ? 12 : MAX_ENVELOPE_POOL;
-
-    const tried = ['inbox_refresh', dedicatedOtpMailbox ? `mbox:${boxName}` : 'mbox:INBOX'];
+    const tried = ['inbox_refresh', 'mbox:INBOX'];
     let allFrom = [];
-    let source = dedicatedOtpMailbox ? 'dedicated_mailbox_latest' : 'from_pokemoncenter_latest';
 
     try {
-        if (dedicatedOtpMailbox) {
-            // フィルタ済みフォルダなら全件→UID新しい方だけ（INBOXの未読山を見に行かない）
-            allFrom = await imapSearch(imap, ['ALL']);
-            tried.push('all_in_mailbox');
-        } else {
-            allFrom = await imapSearch(imap, [['FROM', POKEMON_OTP_FROM]]);
-            tried.push('from_pokemoncenter_online');
-        }
+        allFrom = await imapSearch(imap, [['FROM', POKEMON_OTP_FROM]]);
+        tried.push('from_pokemoncenter_online');
     } catch (e) {
-        tried.push(dedicatedOtpMailbox ? 'all_in_mailbox_fail' : 'from_pokemoncenter_fail');
-        console.log('検索スキップ:', boxName, e.message);
-    }
-
-    let uids = capLatestUids(allFrom, envelopePool);
-
-    if (!dedicatedOtpMailbox) {
-        for (const plan of otpTightSearchPlans(notBeforeMs)) {
-            try {
-                const found = await imapSearch(imap, plan.criteria);
-                if (!found || found.length === 0) {
-                    tried.push(`${plan.name}_empty`);
-                    continue;
-                }
-                if (found.length > MAX_TIGHT_SEARCH_HITS) {
-                    tried.push(`${plan.name}_huge_${found.length}`);
-                    continue;
-                }
-                tried.push(plan.name);
-                uids = mergeLatestUids(uids, found, envelopePool);
-                source = `${plan.name}+latest_from`;
-            } catch (e) {
-                tried.push(`${plan.name}_fail`);
-                console.log('検索スキップ:', plan.name, e.message);
-            }
-        }
+        tried.push('from_pokemoncenter_fail');
+        console.log('検索スキップ: INBOX FROM', e.message);
     }
 
     return {
-        uids,
-        source,
+        uids: capLatestUids(allFrom, MAX_FROM_POOL),
+        source: 'inbox_from_latest_uid',
         tried,
         pokemonCount: allFrom.length,
-        dedicatedMailbox: dedicatedOtpMailbox || undefined,
         notBefore: notBeforeMs || undefined
     };
 }
@@ -438,20 +362,42 @@ function parseHeaderDate(headerBlock) {
     return Number.isNaN(d.getTime()) ? null : d;
 }
 
-function envelopeMetaPasses(meta, targetEmail, notBeforeMs) {
+function messageEnvelopeDate(meta) {
+    return parseHeaderDate(meta.header) || meta.internalDate || null;
+}
+
+function headerFromPokemon(header) {
+    return /pokemoncenter-online|pb-noreply|pokemoncenter/i.test(String(header || ''));
+}
+
+function headerTargetMatch(headerBlock, targetEmail) {
     const target = normalizeEmail(targetEmail);
     if (!target) return false;
-    const header = String(meta.header || '');
-    const rawLower = header.toLowerCase();
-    if (!rawLower.includes(target)) return false;
+    const addrs = extractEmailsFromHeaderText(headerBlock);
+    if (addrs.has(target)) return true;
+    return String(headerBlock || '').toLowerCase().includes(target);
+}
 
-    const date = parseHeaderDate(header) || meta.internalDate;
+function envelopeTimeWindowOk(meta, notBeforeMs) {
+    const date = messageEnvelopeDate(meta);
     if (!date || Number.isNaN(date.getTime())) return false;
     if (!isWithinOtpAge(date)) return false;
     if (notBeforeMs && date.getTime() < notBeforeMs - NOT_BEFORE_GRACE_MS) return false;
+    return true;
+}
 
-    if (/パスコード|ログイン|pokemoncenter|pokemon|pb-noreply/i.test(header)) return true;
-    return rawLower.includes('from:') && rawLower.includes('pokemon');
+function envelopeMetaPassesStrict(meta, targetEmail, notBeforeMs) {
+    const header = String(meta.header || '');
+    if (!headerTargetMatch(header, targetEmail)) return false;
+    if (!envelopeTimeWindowOk(meta, notBeforeMs)) return false;
+    if (headerFromPokemon(header)) return true;
+    return /パスコード|ログイン/i.test(header);
+}
+
+function envelopeMetaPassesRelaxed(meta, notBeforeMs) {
+    const header = String(meta.header || '');
+    if (!headerFromPokemon(header) && !/パスコード|ログイン/i.test(header)) return false;
+    return envelopeTimeWindowOk(meta, notBeforeMs);
 }
 
 function fetchEnvelopeHeadersBatch(imap, uids) {
@@ -469,7 +415,7 @@ function fetchEnvelopeHeadersBatch(imap, uids) {
 
         const timer = setTimeout(() => finish(new Error('エンベロープ取得タイムアウト')), FETCH_ENVELOPE_TIMEOUT_MS);
         const f = imap.fetch(uids, {
-            bodies: 'HEADER.FIELDS (FROM TO SUBJECT DATE DELIVERED-TO X-DELIVERED-TO)',
+            bodies: 'HEADER.FIELDS (FROM TO CC SUBJECT DATE DELIVERED-TO X-DELIVERED-TO ENVELOPE-TO X-ORIGINAL-TO X-ZM-ORIGINAL-RECIPIENT)',
             markSeen: false
         });
 
@@ -502,7 +448,7 @@ function fetchEnvelopeHeadersBatch(imap, uids) {
     });
 }
 
-async function filterUidsByEnvelope(imap, uids, targetEmail, notBeforeMs) {
+async function filterUidsByEnvelope(imap, uids, targetEmail, notBeforeMs, dedicatedMailbox) {
     const sorted = [...uids].sort((a, b) => b - a);
     let headersMap;
     try {
@@ -512,20 +458,28 @@ async function filterUidsByEnvelope(imap, uids, targetEmail, notBeforeMs) {
         return { uids: [], envelopeFiltered: false, envelopeError: e.message };
     }
 
-    const passed = [];
+    const strict = [];
+    const relaxed = [];
     for (const uid of sorted) {
         const meta = headersMap.get(uid);
         if (!meta) continue;
-        if (envelopeMetaPasses(meta, targetEmail, notBeforeMs)) {
-            passed.push(uid);
+        if (envelopeMetaPassesStrict(meta, targetEmail, notBeforeMs)) {
+            strict.push(uid);
+        } else if (dedicatedMailbox && envelopeMetaPassesRelaxed(meta, notBeforeMs)) {
+            relaxed.push(uid);
         }
     }
 
+    const envelopeRelaxed = strict.length === 0 && relaxed.length > 0;
+    const chosen = strict.length > 0 ? strict : relaxed;
+
     return {
-        uids: capLatestUids(passed, MAX_UIDS_TO_SCAN),
+        uids: capLatestUids(chosen, MAX_UIDS_TO_SCAN),
         envelopeFiltered: true,
         envelopeScanned: sorted.length,
-        freshCount: passed.length
+        freshCount: chosen.length,
+        envelopeStrictCount: strict.length,
+        envelopeRelaxed: envelopeRelaxed || undefined
     };
 }
 
@@ -690,7 +644,7 @@ function fetchOTP(config, targetEmail, notBeforeMs, preferredMailbox) {
         });
 
         imap.once('ready', () => {
-            imapOpenOtpMailbox(imap, preferredMailbox).then(async (opened) => {
+            imapOpenOtpMailbox(imap).then(async (opened) => {
                 const box = opened.box;
                 activeMailbox = opened.mailbox;
                 mailboxFallback = !!opened.mailboxFallback;
@@ -702,25 +656,20 @@ function fetchOTP(config, targetEmail, notBeforeMs, preferredMailbox) {
 
                 try {
                     const gathered = await gatherOtpCandidateUids(imap, notBeforeMs, activeMailbox);
-                    const envelope = await filterUidsByEnvelope(imap, gathered.uids, targetEmail, notBeforeMs);
-                    const uids = envelope.uids;
+                    const uids = capLatestUids(gathered.uids, MAX_UIDS_TO_SCAN);
                     const source = gathered.source;
 
                     if (uids.length === 0) {
-                        const waitingForNew = gathered.pokemonCount > MAX_TIGHT_SEARCH_HITS
-                            ? `直近${envelope.envelopeScanned || 0}通には${OTP_MAX_AGE_SECONDS}秒以内のOTPなし（未読${gathered.pokemonCount}件は無視）`
-                            : (notBeforeMs ? 'ログイン後のOTPメール待ち' : '該当メールなし');
                         return done({
                             status: 'pending',
-                            message: waitingForNew,
+                            message: notBeforeMs
+                                ? 'ログイン後のOTPメール待ち（INBOX）'
+                                : 'INBOXにポケセン送信元メールなし',
                             targetEmail: targetEmail || 'none',
                             source,
                             inboxTotal: boxInfo.total,
                             inboxUnseen: boxInfo.unseen,
                             searchTried: gathered.tried.join(','),
-                            envelopeFiltered: envelope.envelopeFiltered,
-                            envelopeScanned: envelope.envelopeScanned,
-                            freshCount: envelope.freshCount,
                             pokemonCount: gathered.pokemonCount,
                             notBefore: notBeforeMs || undefined
                         });
@@ -731,15 +680,15 @@ function fetchOTP(config, targetEmail, notBeforeMs, preferredMailbox) {
                         success.source = source;
                         success.candidateCount = uids.length;
                         success.inboxUnseen = boxInfo.unseen;
-                        success.envelopeFiltered = envelope.envelopeFiltered;
                         success.searchTried = gathered.tried.join(',');
+                        success.pokemonCount = gathered.pokemonCount;
                         return done(success);
                     }
 
                     const rejectHint = success && success._reject ? success._reject : 'no_match';
                     return done({
                         status: 'pending',
-                        message: `候補${uids.length}件スキャンしたが有効なパスコードなし (${rejectHint})`,
+                        message: `INBOX候補${uids.length}件、有効パスコードなし (${rejectHint})`,
                         targetEmail: targetEmail || 'none',
                         candidateCount: uids.length,
                         source,
@@ -749,7 +698,6 @@ function fetchOTP(config, targetEmail, notBeforeMs, preferredMailbox) {
                         nearMiss: success && success.nearMiss ? success.nearMiss : undefined,
                         pokemonCount: gathered.pokemonCount,
                         searchTried: gathered.tried.join(','),
-                        envelopeFiltered: envelope.envelopeFiltered,
                         notBefore: notBeforeMs || undefined,
                         notBeforeIso: notBeforeMs ? new Date(notBeforeMs).toISOString() : undefined
                     });
