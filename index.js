@@ -142,7 +142,7 @@ app.all('/api/regurl', async (req, res) => {
 
 const OTP_SUBJECT_KEY = 'パスコード';
 // 受信からこの秒数以内だけ採用
-const OTP_MAX_AGE_SECONDS = 180;
+const OTP_MAX_AGE_SECONDS = 600;
 const MAX_UIDS_TO_SCAN = 6;
 const REQUEST_TIMEOUT_MS = 12000;
 const IMAP_SEARCH_TIMEOUT_MS = 4000;
@@ -331,33 +331,121 @@ function capLatestUids(uids, limit = MAX_UIDS_TO_SCAN) {
     return sorted.slice(-limit);
 }
 
-const UID_LOOKBACK = 400;
+const RECENT_SCAN = 30;
 
-async function gatherOtpCandidateUids(imap, notBeforeMs, box) {
-    const tried = ['mbox:INBOX'];
-    const uidNext = box && box.uidnext ? Number(box.uidnext) : 0;
-    const startUid = uidNext > UID_LOOKBACK ? uidNext - UID_LOOKBACK : 1;
-    let found = [];
-    const source = 'inbox_uid_window';
+function fetchRecentSeqHeaders(imap, total, count) {
+    const start = Math.max(1, total - count + 1);
+    const range = start + ':' + total;
+    return new Promise((resolve, reject) => {
+        const rows = [];
+        let pending = 0;
+        let ended = false;
+        let settled = false;
+        const finish = () => {
+            if (settled || !ended || pending > 0) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(rows);
+        };
+        const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            resolve(rows);
+        }, 6000);
+        let f;
+        try {
+            f = imap.seq.fetch(range, {
+                bodies: 'HEADER.FIELDS (FROM TO SUBJECT DATE DELIVERED-TO X-DELIVERED-TO)',
+                markSeen: false
+            });
+        } catch (e) {
+            clearTimeout(timer);
+            reject(e);
+            return;
+        }
+        f.on('message', (msg) => {
+            pending++;
+            let uid = null;
+            let header = '';
+            msg.on('attributes', (attrs) => {
+                if (attrs && attrs.uid) uid = attrs.uid;
+            });
+            msg.on('body', (stream) => {
+                stream.on('data', (chunk) => { header += chunk.toString('utf8'); });
+            });
+            msg.once('end', () => {
+                if (uid) rows.push({ uid, header });
+                pending--;
+                finish();
+            });
+        });
+        f.once('error', (err) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            reject(err);
+        });
+        f.once('end', () => {
+            ended = true;
+            finish();
+        });
+    });
+}
 
-    try {
-        found = await imapSearch(imap, [
-            ['UID', startUid + ':*'],
-            ['FROM', POKEMON_OTP_FROM]
-        ]);
-        tried.push('uid_' + startUid + '_from');
-    } catch (e) {
-        tried.push('uid_window_fail');
-        console.log('UID範囲検索失敗:', e.message);
+function headerLooksLikeOtp(header) {
+    const h = String(header || '');
+    return /pokemoncenter-online|pb-noreply|pokemoncenter|パスコード|ログイン用/i.test(h);
+}
+
+async function scanMailboxRecent(imap, mailbox) {
+    const opened = await imapOpenBox(imap, mailbox, false);
+    const total = (opened.box && opened.box.messages && opened.box.messages.total) || 0;
+    if (!total) {
+        return { mailbox: opened.mailbox, uids: [], total: 0, scanned: 0 };
     }
-
+    const rows = await fetchRecentSeqHeaders(imap, total, RECENT_SCAN);
+    const uids = rows.filter((row) => headerLooksLikeOtp(row.header)).map((row) => row.uid);
     return {
-        uids: capLatestUids(found, MAX_UIDS_TO_SCAN),
-        source,
+        mailbox: opened.mailbox,
+        uids,
+        total,
+        scanned: rows.length
+    };
+}
+
+async function gatherOtpCandidateUids(imap) {
+    const tried = ['recent_headers_no_search'];
+    const boxes = [DEFAULT_OTP_MAILBOX, 'PokeOTP'];
+    let last = null;
+    for (const name of boxes) {
+        try {
+            const scanned = await scanMailboxRecent(imap, name);
+            tried.push(`${scanned.mailbox}:scanned${scanned.scanned}:hit${scanned.uids.length}`);
+            last = scanned;
+            if (scanned.uids.length > 0) {
+                return {
+                    uids: capLatestUids(scanned.uids, MAX_UIDS_TO_SCAN),
+                    source: 'recent_header_' + scanned.mailbox,
+                    tried,
+                    mailbox: scanned.mailbox,
+                    pokemonCount: scanned.uids.length,
+                    scanned: scanned.scanned,
+                    inboxTotal: scanned.total
+                };
+            }
+        } catch (e) {
+            tried.push(name + '_fail');
+            console.log('フォルダスキップ:', name, e.message);
+        }
+    }
+    return {
+        uids: [],
+        source: 'recent_header_none',
         tried,
-        pokemonCount: found.length,
-        uidWindowStart: startUid,
-        notBefore: notBeforeMs || undefined
+        mailbox: last ? last.mailbox : DEFAULT_OTP_MAILBOX,
+        pokemonCount: 0,
+        scanned: last ? last.scanned : 0,
+        inboxTotal: last ? last.total : 0
     };
 }
 
@@ -700,33 +788,27 @@ function fetchOTP(config, targetEmail, notBeforeMs, preferredMailbox) {
         });
 
         imap.once('ready', () => {
-            imapOpenOtpMailbox(imap).then(async (opened) => {
-                const box = opened.box;
-                activeMailbox = opened.mailbox;
-                mailboxFallback = !!opened.mailboxFallback;
-
+            gatherOtpCandidateUids(imap).then(async (gathered) => {
+                activeMailbox = gathered.mailbox || DEFAULT_OTP_MAILBOX;
                 const boxInfo = {
-                    total: box && box.messages && box.messages.total,
-                    unseen: box && box.messages && box.messages.unseen
+                    total: gathered.inboxTotal,
+                    unseen: undefined
                 };
 
                 try {
-                    const gathered = await gatherOtpCandidateUids(imap, notBeforeMs, box);
-                    const uids = capLatestUids(gathered.uids, MAX_UIDS_TO_SCAN);
+                    const uids = gathered.uids;
                     const source = gathered.source;
 
                     if (uids.length === 0) {
                         return done({
                             status: 'pending',
-                            message: notBeforeMs
-                                ? 'ログイン後のOTPメール待ち（INBOX）'
-                                : 'INBOXにポケセン送信元メールなし',
+                            message: `末尾${gathered.scanned || 0}通にポケセンOTPなし（INBOXとPokeOTP）`,
                             targetEmail: targetEmail || 'none',
                             source,
                             inboxTotal: boxInfo.total,
-                            inboxUnseen: boxInfo.unseen,
                             searchTried: gathered.tried.join(','),
-                            pokemonCount: gathered.pokemonCount,
+                            pokemonCount: 0,
+                            scanned: gathered.scanned,
                             notBefore: notBeforeMs || undefined
                         });
                     }
